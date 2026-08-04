@@ -1,5 +1,6 @@
 const std = @import("std");
 const html = @import("html.zig");
+const normalized = @import("normalized_metric.zig");
 const payload_ring = @import("payload_ring.zig");
 const templates = @import("templates.zig");
 const types = @import("storage_types.zig");
@@ -11,6 +12,7 @@ pub const SeriesDescriptor = struct {
     generation: u32 = 0,
     occupied: bool = false,
     key: [16]u8 = @splat(0),
+    resource_id: u8 = 0,
     kind: u8 = 0,
     temporality: u8 = 0,
     monotonic: bool = false,
@@ -38,8 +40,7 @@ const IndexEntry = struct {
 };
 
 pub const Input = struct {
-    key: [16]u8,
-    resource: []const u8,
+    resource_id: u8,
     scope: []const u8,
     name: []const u8,
     description: []const u8,
@@ -109,7 +110,15 @@ pub const Store = struct {
             self.rejected +|= 1;
             return error.ItemTooLarge;
         }
-        const series_handle = try self.findOrCreateSeries(input);
+        var metadata_buffer: [max_series_metadata]u8 = undefined;
+        var metadata_writer: MetadataWriter = .{ .bytes = &metadata_buffer };
+        normalized.encode(input.scope, input.name, input.description, input.unit, input.point, input.kind, &metadata_writer) catch |err| {
+            self.rejected +|= 1;
+            return err;
+        };
+        const metadata = metadata_buffer[0..metadata_writer.length];
+        const key = try normalized.seriesKey(input.resource_id, input.kind, input.temporality, input.monotonic, metadata);
+        const series_handle = try self.findOrCreateSeries(key, metadata, input);
         while (self.count == self.points.len or !self.payloads.canAllocate(input.point.len))
             self.evictOldest();
 
@@ -128,7 +137,7 @@ pub const Store = struct {
             .series = series_handle,
             .timestamp = input.timestamp,
             .start_timestamp = input.start_timestamp,
-            .series_key = input.key,
+            .series_key = key,
             .kind = input.kind,
         };
         self.series[series_handle.slot].last_sequence = self.next_sequence;
@@ -144,17 +153,17 @@ pub const Store = struct {
         const point = &self.points[handle.slot];
         if (point.generation != handle.generation or point.sequence == 0) return null;
         const series = self.getSeries(point.series) orelse return null;
-        const decoded = decodeSeriesMetadata(series.metadata[0..series.metadata_length]) catch return null;
+        const metadata = series.metadata[0..series.metadata_length];
         return .{
             .handle = handle,
             .descriptor = point,
             .parts = .{
-                .resource = decoded.resource,
-                .scope = decoded.scope,
+                .resource = std.mem.asBytes(&series.resource_id),
+                .scope = metadata,
                 .item = self.payloads.readable(point.payload),
-                .auxiliary = series.metadata[0..series.metadata_length],
+                .auxiliary = metadata,
             },
-            .primary = decoded.name,
+            .primary = normalized.findField(metadata, .name),
         };
     }
 
@@ -209,13 +218,8 @@ pub const Store = struct {
         return view.descriptor.sequence;
     }
 
-    fn findOrCreateSeries(self: *Store, input: Input) !types.Handle {
-        if (self.lookupSeries(input.key)) |handle| return handle;
-        const metadata_length = try seriesMetadataLength(input);
-        if (metadata_length > max_series_metadata) {
-            self.rejected +|= 1;
-            return error.SeriesMetadataTooLarge;
-        }
+    fn findOrCreateSeries(self: *Store, key: [16]u8, metadata: []const u8, input: Input) !types.Handle {
+        if (self.lookupSeries(key)) |handle| return handle;
 
         var target: usize = undefined;
         if (self.series_count < self.series.len) {
@@ -238,15 +242,16 @@ pub const Store = struct {
         series.* = .{
             .generation = generation,
             .occupied = true,
-            .key = input.key,
+            .key = key,
+            .resource_id = input.resource_id,
             .kind = input.kind,
             .temporality = input.temporality,
             .monotonic = input.monotonic,
-            .metadata_length = @intCast(metadata_length),
+            .metadata_length = @intCast(metadata.len),
             .last_sequence = self.next_sequence,
         };
-        writeSeriesMetadata(series.metadata[0..metadata_length], input);
-        self.seriesIndexPut(input.key, handle);
+        @memcpy(series.metadata[0..metadata.len], metadata);
+        self.seriesIndexPut(key, handle);
         return handle;
     }
 
@@ -394,7 +399,7 @@ fn renderMetricItem(store: *const Store, parts: []const templates.MetricItemPart
         state.page_phase = .gap;
         return true;
     };
-    const metadata = try decodeSeriesMetadata(view.parts.auxiliary);
+    const metadata = view.parts.auxiliary;
     const series = store.getSeries(view.descriptor.series) orelse {
         state.source_index = 0;
         state.page_phase = .gap;
@@ -404,17 +409,17 @@ fn renderMetricItem(store: *const Store, parts: []const templates.MetricItemPart
         const complete = switch (parts[state.item_part]) {
             .blob => |blob| html.copyBytes(blob, &state.source_index, output, length),
             .sequence => copyDecimal(view.descriptor.sequence, state, output, length),
-            .name => html.copyEscaped(metadata.name, &state.source_index, output, length),
-            .description => html.copyEscaped(metadata.description, &state.source_index, output, length),
-            .unit => html.copyEscaped(metadata.unit, &state.source_index, output, length),
+            .name => html.copyEscaped(normalized.findField(metadata, .name), &state.source_index, output, length),
+            .description => html.copyEscaped(normalized.findField(metadata, .description), &state.source_index, output, length),
+            .unit => html.copyEscaped(normalized.findField(metadata, .unit), &state.source_index, output, length),
             .timestamp => copyDecimal(view.descriptor.timestamp, state, output, length),
             .start_timestamp => copyDecimal(view.descriptor.start_timestamp, state, output, length),
             .kind => copyDecimal(view.descriptor.kind, state, output, length),
             .temporality => copyDecimal(series.temporality, state, output, length),
             .monotonic => html.copyBytes(if (series.monotonic) "true" else "false", &state.source_index, output, length),
             .series_key => html.copyHex(&view.descriptor.series_key, &state.source_index, output, length),
-            .resource_hex => html.copyHex(metadata.resource, &state.source_index, output, length),
-            .scope_hex => html.copyHex(metadata.scope, &state.source_index, output, length),
+            .resource_hex => html.copyHex(std.mem.asBytes(&series.resource_id), &state.source_index, output, length),
+            .scope_hex => html.copyHex(normalized.findField(metadata, .scope_name), &state.source_index, output, length),
             .point_hex => html.copyHex(view.parts.item, &state.source_index, output, length),
         };
         if (!complete) return false;
@@ -432,47 +437,67 @@ fn copyDecimal(value: anytype, state: *RenderState, output: []u8, length: *usize
     return html.copyBytes(writer.buffered(), &state.source_index, output, length);
 }
 
-const SeriesMetadata = struct {
-    resource: []const u8,
-    scope: []const u8,
-    name: []const u8,
-    description: []const u8,
-    unit: []const u8,
+const MetadataWriter = struct {
+    bytes: []u8,
+    length: usize = 0,
+
+    pub fn write(self: *MetadataWriter, input: []const u8) !void {
+        if (input.len > self.bytes.len - self.length) return error.SeriesMetadataTooLarge;
+        @memcpy(self.bytes[self.length..][0..input.len], input);
+        self.length += input.len;
+    }
+    pub fn writeByte(self: *MetadataWriter, value: u8) !void {
+        try self.write(&.{value});
+    }
+    pub fn writeU16(self: *MetadataWriter, value: u16) !void {
+        const little = std.mem.nativeToLittle(u16, value);
+        try self.write(std.mem.asBytes(&little));
+    }
+    pub fn writeU32(self: *MetadataWriter, value: u32) !void {
+        const little = std.mem.nativeToLittle(u32, value);
+        try self.write(std.mem.asBytes(&little));
+    }
+    pub fn writeU64(self: *MetadataWriter, value: u64) !void {
+        const little = std.mem.nativeToLittle(u64, value);
+        try self.write(std.mem.asBytes(&little));
+    }
+    pub fn writeString(self: *MetadataWriter, value: []const u8) !void {
+        if (value.len > std.math.maxInt(u32)) return error.SeriesMetadataTooLarge;
+        try self.writeU32(@intCast(value.len));
+        try self.write(value);
+    }
+    pub fn beginLength(self: *MetadataWriter) !usize {
+        try self.writeU32(0);
+        return self.length;
+    }
+    pub fn endLength(self: *MetadataWriter, start: usize) !void {
+        const length = self.length - start;
+        if (length > std.math.maxInt(u32)) return error.SeriesMetadataTooLarge;
+        const little = std.mem.nativeToLittle(u32, @as(u32, @intCast(length)));
+        @memcpy(self.bytes[start - 4 ..][0..4], std.mem.asBytes(&little));
+    }
+    pub fn beginField(self: *MetadataWriter, tag: normalized.Tag) !usize {
+        try self.writeByte(@intFromEnum(tag));
+        return self.beginLength();
+    }
+    pub fn endField(self: *MetadataWriter, start: usize) !void {
+        try self.endLength(start);
+    }
+    pub fn printInt(self: *MetadataWriter, value: i64) !void {
+        var buffer: [32]u8 = undefined;
+        try self.write(std.fmt.bufPrint(&buffer, "{d}", .{value}) catch unreachable);
+    }
+    pub fn printFloat(self: *MetadataWriter, value: f64) !void {
+        var buffer: [64]u8 = undefined;
+        try self.write(std.fmt.bufPrint(&buffer, "{d}", .{value}) catch unreachable);
+    }
+    pub fn writeHex(self: *MetadataWriter, input: []const u8) !void {
+        for (input) |byte| try self.write(&.{ hexDigit(byte >> 4), hexDigit(byte) });
+    }
 };
 
-fn seriesMetadataLength(input: Input) !usize {
-    var result: usize = 10;
-    inline for (.{ input.resource, input.scope, input.name, input.description, input.unit }) |part| {
-        if (part.len > std.math.maxInt(u16)) return error.SeriesMetadataTooLarge;
-        result = std.math.add(usize, result, part.len) catch return error.SeriesMetadataTooLarge;
-    }
-    return result;
-}
-
-fn writeSeriesMetadata(output: []u8, input: Input) void {
-    const parts = .{ input.resource, input.scope, input.name, input.description, input.unit };
-    inline for (parts, 0..) |part, i| types.writeU16(output[i * 2 ..][0..2], @intCast(part.len));
-    var offset: usize = 10;
-    inline for (parts) |part| {
-        @memcpy(output[offset..][0..part.len], part);
-        offset += part.len;
-    }
-}
-
-fn decodeSeriesMetadata(input: []const u8) !SeriesMetadata {
-    if (input.len < 10) return error.CorruptBlob;
-    var lengths: [5]u16 = undefined;
-    for (&lengths, 0..) |*length, i| length.* = types.readU16(input[i * 2 ..][0..2]);
-    var total: usize = 10;
-    for (lengths) |length| total += length;
-    if (total != input.len) return error.CorruptBlob;
-    var offset: usize = 10;
-    var parts: [5][]const u8 = undefined;
-    for (&parts, lengths) |*part, length| {
-        part.* = input[offset..][0..length];
-        offset += length;
-    }
-    return .{ .resource = parts[0], .scope = parts[1], .name = parts[2], .description = parts[3], .unit = parts[4] };
+fn hexDigit(value: u8) u8 {
+    return "0123456789abcdef"[value & 0xf];
 }
 
 fn hashKey(key: [16]u8) usize {
@@ -483,16 +508,13 @@ test "metric store deduplicates series metadata across points" {
     var metadata: [64 * 1024]u8 = undefined;
     var store = try Store.init(&metadata, std.heap.pageSize());
     defer store.deinit();
-    var key: [16]u8 = @splat(0);
-    key[0] = 7;
     const common: Input = .{
-        .key = key,
-        .resource = "resource",
-        .scope = "scope",
+        .resource_id = 7,
+        .scope = &.{},
         .name = "request.duration",
         .description = "duration",
         .unit = "s",
-        .point = "first",
+        .point = "\x21\x01\x00\x00\x00\x00\x00\x00\x00",
         .timestamp = 1,
         .start_timestamp = 0,
         .kind = 1,
@@ -501,29 +523,26 @@ test "metric store deduplicates series metadata across points" {
     };
     const first = try store.insert(common);
     var second_input = common;
-    second_input.point = "second";
+    second_input.point = "\x21\x02\x00\x00\x00\x00\x00\x00\x00";
     second_input.timestamp = 2;
     const second = try store.insert(second_input);
     try std.testing.expectEqual(@as(usize, 1), store.series_count);
     try std.testing.expectEqualStrings("request.duration", store.get(first).?.primary);
-    try std.testing.expectEqualStrings("first", store.get(first).?.parts.item);
-    try std.testing.expectEqualStrings("second", store.get(second).?.parts.item);
+    try std.testing.expectEqualSlices(u8, common.point, store.get(first).?.parts.item);
+    try std.testing.expectEqualSlices(u8, second_input.point, store.get(second).?.parts.item);
 }
 
 test "metric page renders preprocessed layout and point template" {
     var metadata: [64 * 1024]u8 = undefined;
     var store = try Store.init(&metadata, std.heap.pageSize());
     defer store.deinit();
-    var key: [16]u8 = @splat(0);
-    key[0] = 0xab;
     _ = try store.insert(.{
-        .key = key,
-        .resource = "resource",
-        .scope = "scope",
+        .resource_id = 0xab,
+        .scope = &.{},
         .name = "request.<duration>",
         .description = "duration & latency",
         .unit = "s",
-        .point = "point",
+        .point = "\x21\x01\x00\x00\x00\x00\x00\x00\x00",
         .timestamp = 20,
         .start_timestamp = 10,
         .kind = 2,
@@ -547,22 +566,72 @@ test "metric page renders preprocessed layout and point template" {
     try std.testing.expect(std.mem.indexOf(u8, rendered, "<title>Monit metrics</title>") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "request.&lt;duration&gt;") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "duration &amp; latency") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "ab000000000000000000000000000000") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "##") == null);
     try std.testing.expect(std.mem.endsWith(u8, rendered, "</html>\n"));
+}
+
+test "resource identity and point attributes participate in series identity" {
+    var metadata: [64 * 1024]u8 = undefined;
+    var store = try Store.init(&metadata, std.heap.pageSize());
+    defer store.deinit();
+    const base: Input = .{
+        .resource_id = 1,
+        .scope = &.{},
+        .name = "requests",
+        .description = "",
+        .unit = "{request}",
+        .point = "\x3a\x08\x0a\x04zone\x12\x00",
+        .timestamp = 1,
+        .start_timestamp = 0,
+        .kind = 1,
+        .temporality = 0,
+        .monotonic = false,
+    };
+    _ = try store.insert(base);
+    var another_resource = base;
+    another_resource.resource_id = 2;
+    _ = try store.insert(another_resource);
+    var another_attribute = base;
+    another_attribute.point = "\x3a\x09\x0a\x05route\x12\x00";
+    _ = try store.insert(another_attribute);
+    try std.testing.expectEqual(@as(usize, 3), store.series_count);
+}
+
+test "known metric attribute aliases share a series" {
+    var metadata: [64 * 1024]u8 = undefined;
+    var store = try Store.init(&metadata, std.heap.pageSize());
+    defer store.deinit();
+    const old_semconv: Input = .{
+        .resource_id = 1,
+        .scope = &.{},
+        .name = "requests",
+        .description = "",
+        .unit = "{request}",
+        .point = "\x3a\x14\x0a\x0bhttp.method\x12\x05\x0a\x03GET",
+        .timestamp = 1,
+        .start_timestamp = 0,
+        .kind = 1,
+        .temporality = 0,
+        .monotonic = false,
+    };
+    _ = try store.insert(old_semconv);
+    var current_semconv = old_semconv;
+    current_semconv.point = "\x3a\x1c\x0a\x13http.request.method\x12\x05\x0a\x03GET";
+    _ = try store.insert(current_semconv);
+    try std.testing.expectEqual(@as(usize, 1), store.series_count);
 }
 
 test "metric eviction terminates the retained chronological chain" {
     var metadata: [64 * 1024]u8 = undefined;
     var store = try Store.init(&metadata, std.heap.pageSize());
     defer store.deinit();
-    var key: [16]u8 = @splat(0);
-    key[0] = 1;
-    const point: [1000]u8 = @splat('p');
+    var point: [1003]u8 = @splat('p');
+    point[0] = 0x7a;
+    point[1] = 0xe8;
+    point[2] = 0x07;
     for (0..5) |_| _ = try store.insert(.{
-        .key = key,
-        .resource = "resource",
-        .scope = "scope",
+        .resource_id = 1,
+        .scope = &.{},
         .name = "metric",
         .description = "",
         .unit = "1",

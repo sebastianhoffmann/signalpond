@@ -406,9 +406,7 @@ fn visitMetric(resource: []const u8, scope: []const u8, metric: []const u8, visi
         var points = protobuf.Reader.init(field.value.bytes);
         while (try points.next()) |point| {
             if (point.number != 1 or point.wire() != .bytes) continue;
-            var item = pointItem(resource, scope, metric, point.value.bytes, kind);
-            item.key = seriesKey(resource, scope, metric, point.value.bytes, kind);
-            try visitor.onItem(item);
+            try visitor.onItem(pointItem(resource, scope, metric, point.value.bytes, kind));
         }
     }
 }
@@ -502,56 +500,6 @@ fn pointItem(resource: []const u8, scope: []const u8, metric: []const u8, point:
     return result;
 }
 
-fn seriesKey(resource: []const u8, scope: []const u8, metric: []const u8, point: []const u8, kind: u8) [16]u8 {
-    var first = std.hash.Wyhash.init(0);
-    var second = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
-    updateHashes(&first, &second, resource);
-    updateHashes(&first, &second, scope);
-    var reader = protobuf.Reader.init(metric);
-    while (reader.next() catch null) |field| {
-        const number: [1]u8 = .{@truncate(field.number)};
-        switch (field.number) {
-            1, 2, 3 => if (field.wire() == .bytes) {
-                updateHashes(&first, &second, &number);
-                updateHashes(&first, &second, field.value.bytes);
-            },
-            5, 7, 9, 10, 11 => if (field.wire() == .bytes) {
-                updateHashes(&first, &second, &number);
-                var data = protobuf.Reader.init(field.value.bytes);
-                while (data.next() catch null) |property| {
-                    if (property.number == 1 or property.wire() != .varint) continue;
-                    const encoded = std.mem.nativeToLittle(u64, property.value.varint);
-                    updateHashes(&first, &second, std.mem.asBytes(&encoded));
-                }
-            },
-            else => {},
-        }
-    }
-    const attributes_field: u29 = switch (kind) {
-        1, 2, 5 => 7,
-        3 => 9,
-        4 => 1,
-        else => 0,
-    };
-    var point_reader = protobuf.Reader.init(point);
-    while (point_reader.next() catch null) |field| {
-        if (field.number == attributes_field and field.wire() == .bytes) {
-            updateHashes(&first, &second, field.value.bytes);
-        }
-    }
-    var result: [16]u8 = undefined;
-    const a = std.mem.nativeToLittle(u64, first.final());
-    const b = std.mem.nativeToLittle(u64, second.final());
-    @memcpy(result[0..8], std.mem.asBytes(&a));
-    @memcpy(result[8..16], std.mem.asBytes(&b));
-    return result;
-}
-
-fn updateHashes(first: *std.hash.Wyhash, second: *std.hash.Wyhash, input: []const u8) void {
-    first.update(input);
-    second.update(input);
-}
-
 fn copyId(comptime length: usize, output: *[length]u8, input: []const u8) void {
     if (input.len == length) @memcpy(output, input);
 }
@@ -635,15 +583,14 @@ test "stock exporter metric points enter deduplicated metric storage" {
 
         fn onItem(self: *@This(), item: Item) !void {
             _ = try self.store.insert(.{
-                .key = item.key,
-                .resource = item.resource,
+                .resource_id = 1,
                 .scope = item.scope,
                 .name = item.metric_name,
                 .description = item.metric_description,
                 .unit = item.metric_unit,
                 .point = item.record,
-                .timestamp = item.timestamp,
-                .start_timestamp = item.end_timestamp,
+                .timestamp = item.end_timestamp,
+                .start_timestamp = item.timestamp,
                 .kind = item.kind,
                 .temporality = item.metric_temporality,
                 .monotonic = item.metric_monotonic,
@@ -698,20 +645,6 @@ test "stock exporter spans enter normalized trace storage" {
     try std.testing.expectEqualStrings("stock-dotnet-span", normalized_span.findField(view.blob, .name));
     try std.testing.expect(view.blob.len < fixtures.traces.len);
     try std.testing.expectEqualStrings("unknown_service:monit-dotnet-smoke", resources.get(view.descriptor.resource_id).service_name);
-}
-
-test "metric series key excludes point values and timestamps" {
-    const first = [_]u8{ 0x0a, 0x01, 'x', 0x2a, 0x0c, 0x0a, 0x0a, 0x19, 1, 0, 0, 0, 0, 0, 0, 0 };
-    const second = [_]u8{ 0x0a, 0x01, 'x', 0x2a, 0x0c, 0x0a, 0x0a, 0x19, 2, 0, 0, 0, 0, 0, 0, 0 };
-    try std.testing.expectEqualSlices(u8, &seriesKey(&.{}, &.{}, &first, &.{}, 1), &seriesKey(&.{}, &.{}, &second, &.{}, 1));
-}
-
-test "metric series key includes point attributes" {
-    const first_point = [_]u8{ 0x3a, 0x03, 0x0a, 0x01, 'a' };
-    const second_point = [_]u8{ 0x3a, 0x03, 0x0a, 0x01, 'b' };
-    const first = seriesKey(&.{}, &.{}, &.{}, &first_point, 1);
-    const second = seriesKey(&.{}, &.{}, &.{}, &second_point, 1);
-    try std.testing.expect(!std.mem.eql(u8, &first, &second));
 }
 
 test "span item extracts parent span id" {
