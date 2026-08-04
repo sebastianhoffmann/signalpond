@@ -192,6 +192,64 @@ function decorateTelemetry(root = document) {
 
 const liveUpdateIntervalMs = 1_000;
 let liveUpdateInFlight = false;
+let signalFilters = null;
+
+function signalListItems(list) {
+  return [...list.children].filter((item) => item instanceof HTMLElement && item.dataset.resourceId !== undefined);
+}
+
+function signalItemResourceName(item) {
+  return item.querySelector("[data-resource-open]")?.textContent.trim() || "Unknown resource";
+}
+
+function applySignalFilters() {
+  if (!signalFilters) return;
+  const resourceName = signalFilters.resource.value;
+  const query = signalFilters.text.value.trim().toLocaleLowerCase();
+  for (const item of signalListItems(signalFilters.list)) {
+    const searchable = item.querySelector("[data-filter-text]")?.textContent ?? "";
+    const key = item.dataset.seriesKey ?? "";
+    const resourceMatches = resourceName === "" || signalItemResourceName(item) === resourceName;
+    const textMatches = query === "" || `${searchable}\n${key}`.toLocaleLowerCase().includes(query);
+    item.hidden = !(resourceMatches && textMatches);
+  }
+}
+
+function refreshSignalFilterResources() {
+  if (!signalFilters) return;
+  const previous = signalFilters.resource.value;
+  const resources = new Map();
+  for (const item of signalListItems(signalFilters.list)) {
+    const name = signalItemResourceName(item);
+    if (!resources.has(name)) resources.set(name, name);
+  }
+
+  const options = [...resources]
+    .sort((left, right) => left[1].localeCompare(right[1], undefined, { sensitivity: "base" }))
+    .map(([name, label]) => {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = label;
+      return option;
+    });
+  signalFilters.resource.replaceChildren(new Option("All", ""), ...options);
+  if (resources.has(previous)) signalFilters.resource.value = previous;
+  applySignalFilters();
+}
+
+function initializeSignalFilters() {
+  const controls = document.querySelector("[data-signal-filters]");
+  const listId = controls?.dataset.listId;
+  const list = listId ? document.getElementById(listId) : null;
+  const resource = controls?.querySelector("[data-resource-filter]");
+  const text = controls?.querySelector("[data-text-filter]");
+  if (!list || !(resource instanceof HTMLSelectElement) || !(text instanceof HTMLInputElement)) return;
+
+  signalFilters = { list, resource, text };
+  resource.addEventListener("change", applySignalFilters);
+  text.addEventListener("input", applySignalFilters);
+  refreshSignalFilterResources();
+}
 
 function parseSequence(value) {
   try {
@@ -230,10 +288,9 @@ function fragmentElements(html) {
 }
 
 function highlightLiveItem(item, kind) {
-  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   const className = kind === "updated" ? "live-updated" : "live-added";
   item.classList.add(className);
-  item.addEventListener("animationend", () => item.classList.remove(className), { once: true });
+  window.setTimeout(() => item.classList.remove(className), kind === "updated" ? 1_200 : 1_600);
 }
 
 function applyLiveUpdate(signal, list, html, oldest) {
@@ -264,6 +321,7 @@ function applyLiveUpdate(signal, list, html, oldest) {
   pruneEvictedItems(list, oldest);
   formatTimestamps(list);
   decorateTelemetry(list);
+  refreshSignalFilterResources();
 }
 
 function liveUpdateTarget() {
@@ -509,4 +567,5 @@ document.addEventListener("keydown", (event) => {
 
 formatTimestamps();
 decorateTelemetry();
+initializeSignalFilters();
 startLiveUpdates();

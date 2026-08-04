@@ -3,38 +3,43 @@
 @source "./*.html";
 
 @keyframes monit-live-added {
-  from {
-    background-color: rgb(8 47 73);
-    box-shadow: inset 3px 0 0 rgb(56 189 248 / 0.8);
+  0%, 10% {
+    box-shadow: inset 3px 0 0 rgb(56 189 248 / 0.7);
   }
-  to {
-    background-color: rgb(2 6 23);
+  100% {
     box-shadow: inset 3px 0 0 rgb(56 189 248 / 0);
   }
 }
 
 @keyframes monit-live-updated {
-  from {
-    background-color: rgb(69 26 3);
-    box-shadow: inset 3px 0 0 rgb(251 191 36 / 0.75);
+  0%, 10% {
+    box-shadow: inset 3px 0 0 rgb(251 191 36 / 0.65);
   }
-  to {
-    background-color: rgb(2 6 23);
+  100% {
     box-shadow: inset 3px 0 0 rgb(251 191 36 / 0);
   }
 }
 
-.live-added {
+.live-added:not(tr),
+.live-added > td:first-child {
   animation: monit-live-added 1.6s ease-out;
 }
 
-.live-updated {
+.live-updated:not(tr),
+.live-updated > td:first-child {
   animation: monit-live-updated 1.2s ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .live-added,
-  .live-updated {
+  .live-added:not(tr),
+  .live-added > td:first-child {
     animation: none;
+    box-shadow: inset 3px 0 0 rgb(56 189 248 / 0.7);
+  }
+
+  .live-updated:not(tr),
+  .live-updated > td:first-child {
+    animation: none;
+    box-shadow: inset 3px 0 0 rgb(251 191 36 / 0.65);
   }
 }

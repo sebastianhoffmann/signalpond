@@ -1,6 +1,18 @@
 <section>
   <h1 class="text-2xl font-semibold">Traces</h1>
   <p class="mt-2 text-slate-400">Retained root spans, newest first.</p>
+  <div data-signal-filters data-list-id="trace-list" class="mt-5 flex flex-wrap items-end gap-3">
+    <label class="grid gap-1 text-xs font-medium text-slate-400">
+      Resource
+      <select data-resource-filter class="min-w-48 rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100">
+        <option value="">All</option>
+      </select>
+    </label>
+    <label class="grid min-w-64 flex-1 gap-1 text-xs font-medium text-slate-400">
+      Filter traces
+      <input data-text-filter type="search" autocomplete="off" placeholder="Search trace names" class="rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600">
+    </label>
+  </div>
   <div class="mt-6 overflow-x-auto rounded-lg border border-slate-800">
     <table class="w-full border-collapse text-left text-sm">
       <thead class="bg-slate-900 text-xs uppercase tracking-wide text-slate-400">
