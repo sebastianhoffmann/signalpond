@@ -6,6 +6,7 @@ const log_storage = @import("logs.zig");
 const trace_storage = @import("traces.zig");
 const metric_storage = @import("metrics.zig");
 const otlp = @import("otlp.zig");
+const resource_storage = @import("resources.zig");
 const storage_types = @import("storage_types.zig");
 const status_partial = @import("status.zig");
 const templates = @import("templates.zig");
@@ -94,6 +95,7 @@ pub const Server = struct {
     output_buffers: []u8,
     body_owners: []?usize,
     body_buffers: []u8,
+    resources: resource_storage.Registry,
     logs_store: log_storage.Store,
     traces_store: trace_storage.Store,
     metrics_store: metric_storage.Store,
@@ -129,6 +131,7 @@ pub const Server = struct {
         layout.ingestion.used = ingestion_fba.end_index;
         layout.ingestion.high_water = ingestion_fba.end_index;
 
+        const resources = try resource_storage.Registry.init(layout.resources.slice(heap));
         var logs_store = try log_storage.Store.init(layout.logs.slice(heap), layout.logs_payload_capacity);
         errdefer logs_store.deinit();
         var traces_store = try trace_storage.Store.init(layout.traces.slice(heap), layout.traces_payload_capacity);
@@ -154,6 +157,7 @@ pub const Server = struct {
             .output_buffers = output_buffers,
             .body_owners = body_owners,
             .body_buffers = body_buffers,
+            .resources = resources,
             .logs_store = logs_store,
             .traces_store = traces_store,
             .metrics_store = metrics_store,
@@ -626,7 +630,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .traces => {
-                const result = trace_storage.renderPage(&self.traces_store, &self.assets, &conn.html_render_state.traces, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = trace_storage.renderPage(&self.traces_store, &self.resources, &self.assets, &conn.html_render_state.traces, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -634,7 +638,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .trace_detail => {
-                const result = trace_storage.renderDetail(&self.traces_store, &self.assets, &conn.html_render_state.trace_detail, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = trace_storage.renderDetail(&self.traces_store, &self.resources, &self.assets, &conn.html_render_state.trace_detail, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("trace detail template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -843,6 +847,10 @@ fn writeStatusJson(self: *Server, writer: *std.Io.Writer, uptime_ms: i64) !void 
         .{ self.config.metrics_memory_bytes, self.layout.metrics.capacity, self.metrics_store.payloadCapacity(), self.metrics_store.payloadUsed(), self.metrics_store.pointCapacity(), self.metrics_store.count, self.metrics_store.seriesCapacity(), self.metrics_store.series_count, self.metrics_store.indexCapacity(), self.metrics_store.oldestSequence(), self.metrics_store.newestSequence(), self.metrics_store.evictions },
     );
     try writer.print(
+        "\"resources\":{{\"attribute_capacity_bytes\":{d},\"attribute_used_bytes\":{d},\"descriptors\":{{\"capacity\":{d},\"retained\":{d}}},\"evictions\":{d},\"rejected\":{d}}},",
+        .{ resource_storage.attribute_capacity, self.resources.used, resource_storage.descriptor_capacity, self.resources.count(), self.resources.evictions, self.resources.rejected },
+    );
+    try writer.print(
         "\"operational\":{{\"capacity\":{d},\"ingestion\":{{\"capacity\":{d},\"used\":{d},\"slots\":{d}}},\"serving\":{{\"capacity\":{d},\"used\":{d},\"high_water\":{d}}},\"runtime\":{{\"capacity\":{d},\"used\":{d}}}}}}},",
         .{ self.layout.operationalCapacity(), self.layout.ingestion.capacity, self.layout.ingestion.used, self.layout.ingestion_slots, self.layout.serving.capacity, self.layout.serving.used, self.layout.serving.high_water, self.layout.runtime.capacity, self.layout.runtime.used },
     );
@@ -855,8 +863,12 @@ fn writeStatusJson(self: *Server, writer: *std.Io.Writer, uptime_ms: i64) !void 
 const StoreSink = struct {
     server: *Server,
     rejected: u64 = 0,
+    resource: []const u8 = &.{},
+    resource_id: u8 = 0,
+    resource_initialized: bool = false,
 
     pub fn onItem(self: *StoreSink, item: otlp.Item) !void {
+        const resource_id = try self.resolveResource(item.resource);
         const accepted = switch (item.signal) {
             .logs => self.server.logs_store.insert(.{
                 .resource = item.resource,
@@ -869,7 +881,7 @@ const StoreSink = struct {
                 .severity = item.severity,
             }),
             .traces => self.server.traces_store.insert(.{
-                .resource = item.resource,
+                .resource_id = resource_id,
                 .scope = item.scope,
                 .record = item.record,
                 .trace_id = item.key,
@@ -908,6 +920,15 @@ const StoreSink = struct {
             .traces => self.server.counters.accepted_spans +|= 1,
             .metrics => self.server.counters.accepted_metric_points +|= 1,
         }
+    }
+
+    fn resolveResource(self: *StoreSink, resource: []const u8) !u8 {
+        if (!self.resource_initialized or self.resource.ptr != resource.ptr or self.resource.len != resource.len) {
+            self.resource = resource;
+            self.resource_id = try self.server.resources.resolve(resource);
+            self.resource_initialized = true;
+        }
+        return self.resource_id;
     }
 };
 
@@ -1015,6 +1036,7 @@ test "status reports each store's independent capacity limits" {
     defer traces_store.deinit();
     var metrics_store = try metric_storage.Store.init(layout.metrics.slice(heap), layout.metrics_payload_capacity);
     defer metrics_store.deinit();
+    const resources = try resource_storage.Registry.init(layout.resources.slice(heap));
 
     var server: Server = undefined;
     server.config = config;
@@ -1024,14 +1046,18 @@ test "status reports each store's independent capacity limits" {
     server.logs_store = logs_store;
     server.traces_store = traces_store;
     server.metrics_store = metrics_store;
+    server.resources = resources;
     server.counters = .{};
 
     var buffer: [output_capacity - 256]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
     try writeStatusJson(&server, &writer, 123);
     const json = writer.buffered();
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+    defer parsed.deinit();
     try std.testing.expect(std.mem.indexOf(u8, json, "\"payload\":{\"capacity_bytes\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"descriptors\":{\"capacity\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"points\":{\"capacity\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"index_capacity\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"attribute_capacity_bytes\":2097152") != null);
 }

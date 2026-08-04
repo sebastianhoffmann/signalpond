@@ -663,17 +663,22 @@ test "stock exporter metric points enter deduplicated metric storage" {
 test "stock exporter spans enter normalized trace storage" {
     const trace_storage = @import("traces.zig");
     const normalized_span = @import("normalized_span.zig");
+    const resource_storage = @import("resources.zig");
     const fixtures = @import("otlp_dotnet_fixture");
     var metadata: [64 * 1024]u8 = undefined;
     var trace_store = try trace_storage.Store.init(&metadata, std.heap.pageSize());
     defer trace_store.deinit();
+    const resource_memory = try std.testing.allocator.alloc(u8, resource_storage.memoryCapacity());
+    defer std.testing.allocator.free(resource_memory);
+    var resources = try resource_storage.Registry.init(resource_memory);
 
     const Sink = struct {
         store: *trace_storage.Store,
+        resources: *resource_storage.Registry,
 
         fn onItem(self: *@This(), item: Item) !void {
             _ = try self.store.insert(.{
-                .resource = item.resource,
+                .resource_id = try self.resources.resolve(item.resource),
                 .scope = item.scope,
                 .record = item.record,
                 .trace_id = item.key,
@@ -685,13 +690,14 @@ test "stock exporter spans enter normalized trace storage" {
             });
         }
     };
-    var sink: Sink = .{ .store = &trace_store };
+    var sink: Sink = .{ .store = &trace_store, .resources = &resources };
     try visitItems(.traces, fixtures.traces, &sink);
 
     try std.testing.expectEqual(@as(usize, 1), trace_store.count);
     const view = trace_store.get(trace_store.newestHandle().?).?;
     try std.testing.expectEqualStrings("stock-dotnet-span", normalized_span.findField(view.blob, .name));
     try std.testing.expect(view.blob.len < fixtures.traces.len);
+    try std.testing.expectEqualStrings("unknown_service:monit-dotnet-smoke", resources.get(view.descriptor.resource_id).service_name);
 }
 
 test "metric series key excludes point values and timestamps" {

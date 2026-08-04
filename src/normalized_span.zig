@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const attributes = @import("attributes.zig");
 const protobuf = @import("protobuf.zig");
 
 pub const Tag = enum(u8) {
@@ -14,24 +15,15 @@ pub const Tag = enum(u8) {
     link = 10,
 };
 
-pub const ValueType = enum(u8) {
-    empty,
-    string,
-    boolean,
-    integer,
-    double,
-    bytes,
-    array,
-    key_value_list,
-};
+pub const ValueType = attributes.ValueType;
+pub const Attribute = attributes.Attribute;
 
 pub const Extracted = struct {
     status: u8 = 0,
     http_status: u16 = 0,
 };
 
-pub fn encode(resource: []const u8, scope: []const u8, span: []const u8, sink: anytype) !Extracted {
-    try encodeResource(resource, sink);
+pub fn encode(scope: []const u8, span: []const u8, sink: anytype) !Extracted {
     try encodeScope(scope, sink);
     var extracted: Extracted = .{};
     var reader = protobuf.Reader.init(span);
@@ -47,11 +39,14 @@ pub fn encode(resource: []const u8, scope: []const u8, span: []const u8, sink: a
     return extracted;
 }
 
-fn encodeResource(input: []const u8, sink: anytype) !void {
+pub fn encodeResource(input: []const u8, sink: anytype) !void {
     var reader = protobuf.Reader.init(input);
     while (try reader.next()) |field| {
-        if (field.number == 1 and field.wire() == .bytes)
+        if (field.number == 1 and field.wire() == .bytes) {
+            const key = try attributes.protobufKnownKey(field.value.bytes);
+            if (key == .service_namespace or key == .service_name or key == .service_instance_id or key == .service_version) continue;
             try encodeAttribute(field.value.bytes, .resource_attribute, sink, null);
+        }
     }
 }
 
@@ -118,138 +113,11 @@ fn encodeAttribute(input: []const u8, tag: Tag, sink: anytype, extracted: ?*Extr
 }
 
 fn writeAttributePayload(input: []const u8, sink: anytype, extracted: ?*Extracted) !void {
-    var key: []const u8 = &.{};
-    var value: []const u8 = &.{};
-    var reader = protobuf.Reader.init(input);
-    while (try reader.next()) |field| switch (field.number) {
-        1 => {
-            if (field.wire() == .bytes) key = field.value.bytes;
-        },
-        2 => {
-            if (field.wire() == .bytes) value = field.value.bytes;
-        },
-        else => {},
-    };
-    try sink.writeString(key);
-    const value_type = try writeAnyValue(value, sink);
-    if (extracted) |result| {
-        if ((std.mem.eql(u8, key, "http.response.status_code") or std.mem.eql(u8, key, "http.status_code")) and value_type == .integer)
-            result.http_status = @intCast(@min(parseAnyInteger(value), std.math.maxInt(u16)));
+    const result = try attributes.encodeProtobuf(input, sink);
+    if (extracted) |output| {
+        if (result.key == .http_response_status_code and result.integer != null)
+            output.http_status = @intCast(@min(result.integer.?, std.math.maxInt(u16)));
     }
-}
-
-fn writeAnyValue(input: []const u8, sink: anytype) !ValueType {
-    const selected = try selectAnyValue(input);
-    const field = selected orelse {
-        try sink.writeByte(@intFromEnum(ValueType.empty));
-        try sink.writeString("");
-        return .empty;
-    };
-    const value_type: ValueType = switch (field.number) {
-        1 => .string,
-        2 => .boolean,
-        3 => .integer,
-        4 => .double,
-        5 => .array,
-        6 => .key_value_list,
-        7 => .bytes,
-        else => .empty,
-    };
-    try sink.writeByte(@intFromEnum(value_type));
-    const start = try sink.beginLength();
-    try writeValueDisplay(field, value_type, sink);
-    try sink.endLength(start);
-    return value_type;
-}
-
-fn writeValueDisplay(field: protobuf.Field, value_type: ValueType, sink: anytype) anyerror!void {
-    switch (value_type) {
-        .empty => {},
-        .string => try sink.write(field.value.bytes),
-        .boolean => try sink.write(if (field.value.varint == 0) "false" else "true"),
-        .integer => try sink.printInt(@bitCast(field.value.varint)),
-        .double => try sink.printFloat(@bitCast(field.value.fixed64)),
-        .bytes => try sink.writeHex(field.value.bytes),
-        .array => try writeArray(field.value.bytes, sink),
-        .key_value_list => try writeKeyValueList(field.value.bytes, sink),
-    }
-}
-
-fn selectAnyValue(input: []const u8) !?protobuf.Field {
-    var selected: ?protobuf.Field = null;
-    var reader = protobuf.Reader.init(input);
-    while (try reader.next()) |field| selected = field;
-    return selected;
-}
-
-fn writeArray(input: []const u8, sink: anytype) anyerror!void {
-    try sink.write("[");
-    var first = true;
-    var reader = protobuf.Reader.init(input);
-    while (try reader.next()) |field| {
-        if (field.number != 1 or field.wire() != .bytes) continue;
-        if (!first) try sink.write(", ");
-        first = false;
-        const nested = (try selectAnyValue(field.value.bytes)) orelse continue;
-        const nested_type: ValueType = switch (nested.number) {
-            1 => .string,
-            2 => .boolean,
-            3 => .integer,
-            4 => .double,
-            5 => .array,
-            6 => .key_value_list,
-            7 => .bytes,
-            else => .empty,
-        };
-        try writeValueDisplay(nested, nested_type, sink);
-    }
-    try sink.write("]");
-}
-
-fn writeKeyValueList(input: []const u8, sink: anytype) anyerror!void {
-    try sink.write("{");
-    var first = true;
-    var reader = protobuf.Reader.init(input);
-    while (try reader.next()) |field| {
-        if (field.number != 1 or field.wire() != .bytes) continue;
-        if (!first) try sink.write(", ");
-        first = false;
-        var key: []const u8 = &.{};
-        var value: []const u8 = &.{};
-        var attribute = protobuf.Reader.init(field.value.bytes);
-        while (try attribute.next()) |part| switch (part.number) {
-            1 => {
-                if (part.wire() == .bytes) key = part.value.bytes;
-            },
-            2 => {
-                if (part.wire() == .bytes) value = part.value.bytes;
-            },
-            else => {},
-        };
-        try sink.write(key);
-        try sink.write(": ");
-        const nested = (try selectAnyValue(value)) orelse continue;
-        const nested_type: ValueType = switch (nested.number) {
-            1 => .string,
-            2 => .boolean,
-            3 => .integer,
-            4 => .double,
-            5 => .array,
-            6 => .key_value_list,
-            7 => .bytes,
-            else => .empty,
-        };
-        try writeValueDisplay(nested, nested_type, sink);
-    }
-    try sink.write("}");
-}
-
-fn parseAnyInteger(input: []const u8) u64 {
-    var reader = protobuf.Reader.init(input);
-    while (reader.next() catch null) |field| {
-        if (field.number == 3 and field.wire() == .varint) return field.value.varint;
-    }
-    return 0;
 }
 
 fn writeField(sink: anytype, tag: Tag, bytes: []const u8) !void {
@@ -278,23 +146,8 @@ pub const Iterator = struct {
     }
 };
 
-pub const Attribute = struct {
-    key: []const u8,
-    value_type: ValueType,
-    value: []const u8,
-};
-
 pub fn decodeAttribute(payload: []const u8) !Attribute {
-    var offset: usize = 0;
-    const key = try readString(payload, &offset);
-    if (offset == payload.len) return error.InvalidNormalizedSpan;
-    const raw_type = payload[offset];
-    if (raw_type > @intFromEnum(ValueType.key_value_list)) return error.InvalidNormalizedSpan;
-    const value_type: ValueType = @enumFromInt(raw_type);
-    offset += 1;
-    const value = try readString(payload, &offset);
-    if (offset != payload.len) return error.InvalidNormalizedSpan;
-    return .{ .key = key, .value_type = value_type, .value = value };
+    return attributes.decode(payload);
 }
 
 pub fn findField(bytes: []const u8, tag: Tag) []const u8 {
