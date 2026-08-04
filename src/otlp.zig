@@ -659,6 +659,52 @@ test "stock exporter spans enter normalized trace storage" {
     try std.testing.expectEqualStrings("unknown_service:monit-dotnet-smoke", resources.get(view.descriptor.resource_id).service_name);
 }
 
+test "stock exporter logs use global resource and scope registries" {
+    const log_storage = @import("logs.zig");
+    const normalized_log = @import("normalized_log.zig");
+    const resource_storage = @import("resources.zig");
+    const scope_storage = @import("scopes.zig");
+    const fixtures = @import("otlp_dotnet_fixture");
+    var metadata: [64 * 1024]u8 = undefined;
+    var log_store = try log_storage.Store.init(&metadata, std.heap.pageSize());
+    defer log_store.deinit();
+    const resource_memory = try std.testing.allocator.alloc(u8, resource_storage.memoryCapacity());
+    defer std.testing.allocator.free(resource_memory);
+    var resources = try resource_storage.Registry.init(resource_memory);
+    const scope_memory = try std.testing.allocator.alloc(u8, scope_storage.memoryCapacity());
+    defer std.testing.allocator.free(scope_memory);
+    var scopes = try scope_storage.Registry.init(scope_memory);
+
+    const Sink = struct {
+        store: *log_storage.Store,
+        resources: *resource_storage.Registry,
+        scopes: *scope_storage.Registry,
+
+        fn onItem(self: *@This(), item: Item) !void {
+            _ = try self.store.insert(.{
+                .resource_id = try self.resources.resolve(item.resource),
+                .scope_id = try self.scopes.resolve(item.scope, item.scope_schema_url),
+                .record = item.record,
+                .timestamp = item.timestamp,
+                .observed_timestamp = item.end_timestamp,
+                .trace_id = item.key,
+                .span_id = item.secondary,
+                .severity = item.severity,
+            });
+        }
+    };
+    var sink: Sink = .{ .store = &log_store, .resources = &resources, .scopes = &scopes };
+    try visitItems(.logs, fixtures.logs, &sink);
+
+    try std.testing.expectEqual(@as(usize, 1), log_store.count);
+    const view = log_store.get(log_store.newestHandle().?).?;
+    try std.testing.expectEqualStrings("stock-dotnet-log", normalized_log.findField(view.blob, .body));
+    try std.testing.expectEqualStrings("Information", normalized_log.findField(view.blob, .severity_text));
+    try std.testing.expectEqualStrings("monit-smoke", scopes.get(view.descriptor.scope_id).name);
+    try std.testing.expectEqualStrings("unknown_service:monit-dotnet-smoke", resources.get(view.descriptor.resource_id).service_name);
+    try std.testing.expect(view.blob.len < fixtures.logs.len);
+}
+
 test "span item extracts parent span id" {
     const record = [_]u8{ 0x22, 0x08, 1, 2, 3, 4, 5, 6, 7, 8 };
     const item = spanItem(&.{}, &.{}, &.{}, &record);

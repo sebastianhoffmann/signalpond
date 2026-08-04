@@ -1,14 +1,8 @@
-<article class="rounded border border-slate-800 p-4" data-sequence="##SEQUENCE##">
-  <h2 class="font-medium">##BODY##</h2>
-  <dl>
-    <dt>sequence</dt><dd>##SEQUENCE##</dd>
-    <dt>timestamp_unix_nano</dt><dd>##TIMESTAMP##</dd>
-    <dt>observed_timestamp_unix_nano</dt><dd>##OBSERVED_TIMESTAMP##</dd>
-    <dt>severity</dt><dd>##SEVERITY##</dd>
-    <dt>trace_id</dt><dd><code>##TRACE_ID##</code></dd>
-    <dt>span_id</dt><dd><code>##SPAN_ID##</code></dd>
-  </dl>
-  <h3>resource ID</h3><pre>##RESOURCE_HEX##</pre>
-  <h3>scope ID</h3><pre>##SCOPE_HEX##</pre>
-  <h3>log protobuf</h3><pre>##LOG_HEX##</pre>
+<article tabindex="0" role="button" data-log-open data-log-sequence="##SEQUENCE##" class="cursor-pointer rounded border border-slate-800 bg-slate-950 px-4 py-3 outline-none hover:bg-slate-900 focus:bg-slate-900 focus:ring-2 focus:ring-inset focus:ring-sky-500">
+  <div class="flex items-center gap-3 text-xs text-slate-500">
+    <time data-unix-nano="##TIMESTAMP##">##TIMESTAMP##</time>
+    <span>##SEVERITY##</span>
+    <button type="button" data-resource-open data-resource-id="##RESOURCE_ID##" class="text-sky-400 hover:text-sky-300 hover:underline">##SERVICE_NAME##</button>
+  </div>
+  <div class="mt-1 whitespace-pre-wrap break-words text-sm text-slate-100">##BODY##</div>
 </article>

@@ -80,11 +80,16 @@ pub const LogItemPart = union(enum) {
     timestamp,
     observed_timestamp,
     severity,
+    event_name,
     trace_id,
     span_id,
-    resource_hex,
-    scope_hex,
-    log_hex,
+    resource_id,
+    service_name,
+    service_instance,
+    scope_id,
+    scope_name,
+    scope_version,
+    attribute_bag,
 };
 
 pub const MetricsPart = union(enum) {
@@ -252,6 +257,7 @@ pub const Assets = struct {
     scope_detail: Template(ScopeDetailPart) = .{},
     logs: Template(LogsPart) = .{},
     log_item: Template(LogItemPart) = .{},
+    log_detail: Template(LogItemPart) = .{},
     metrics: Template(MetricsPart) = .{},
     metric_item: Template(MetricItemPart) = .{},
     metric_detail: Template(MetricDetailPart) = .{},
@@ -277,6 +283,7 @@ pub const Assets = struct {
             try result.ensureScopeDetail();
             try result.ensureLogs();
             try result.ensureLogItem();
+            try result.ensureLogDetail();
             try result.ensureMetrics();
             try result.ensureMetricItem();
             try result.ensureMetricDetail();
@@ -299,6 +306,7 @@ pub const Assets = struct {
         self.scope_detail.release(self.allocator);
         self.logs.release(self.allocator);
         self.log_item.release(self.allocator);
+        self.log_detail.release(self.allocator);
         self.metrics.release(self.allocator);
         self.metric_item.release(self.allocator);
         self.metric_detail.release(self.allocator);
@@ -337,6 +345,7 @@ pub const Assets = struct {
                     self.scope_detail.dirty = true;
                     self.logs.dirty = true;
                     self.log_item.dirty = true;
+                    self.log_detail.dirty = true;
                     self.metrics.dirty = true;
                     self.metric_item.dirty = true;
                     self.metric_detail.dirty = true;
@@ -506,6 +515,23 @@ pub const Assets = struct {
         self.log_item.replace(self.allocator, source, parts);
     }
 
+    pub fn ensureLogDetail(self: *Assets) !void {
+        if (!self.log_detail.dirty) return;
+        self.log_detail.dirty = false;
+        const source = self.load("log_detail.html", build_options.log_detail_html) catch |err| {
+            if (self.log_detail.parts.len == 0) return err;
+            reportReloadFailure("log_detail.html", err);
+            return;
+        };
+        const parts = parseLogItem(self.allocator, source) catch |err| {
+            self.allocator.free(source);
+            if (self.log_detail.parts.len == 0) return err;
+            reportReloadFailure("log_detail.html", err);
+            return;
+        };
+        self.log_detail.replace(self.allocator, source, parts);
+    }
+
     pub fn ensureMetrics(self: *Assets) !void {
         if (!self.metrics.dirty) return;
         self.metrics.dirty = false;
@@ -651,6 +677,9 @@ pub const Assets = struct {
             break :blk true;
         } else if (std.mem.eql(u8, name, "log_list_item.html")) blk: {
             self.log_item.dirty = true;
+            break :blk true;
+        } else if (std.mem.eql(u8, name, "log_detail.html")) blk: {
+            self.log_detail.dirty = true;
             break :blk true;
         } else if (std.mem.eql(u8, name, "metrics.html")) blk: {
             self.metrics.dirty = true;
@@ -832,11 +861,16 @@ fn parseLogItem(allocator: std.mem.Allocator, source: []const u8) ![]LogItemPart
         .{ .name = "TIMESTAMP", .part = .timestamp },
         .{ .name = "OBSERVED_TIMESTAMP", .part = .observed_timestamp },
         .{ .name = "SEVERITY", .part = .severity },
+        .{ .name = "EVENT_NAME", .part = .event_name },
         .{ .name = "TRACE_ID", .part = .trace_id },
         .{ .name = "SPAN_ID", .part = .span_id },
-        .{ .name = "RESOURCE_HEX", .part = .resource_hex },
-        .{ .name = "SCOPE_HEX", .part = .scope_hex },
-        .{ .name = "LOG_HEX", .part = .log_hex },
+        .{ .name = "RESOURCE_ID", .part = .resource_id },
+        .{ .name = "SERVICE_NAME", .part = .service_name },
+        .{ .name = "SERVICE_INSTANCE", .part = .service_instance },
+        .{ .name = "SCOPE_ID", .part = .scope_id },
+        .{ .name = "SCOPE_NAME", .part = .scope_name },
+        .{ .name = "SCOPE_VERSION", .part = .scope_version },
+        .{ .name = "ATTRIBUTE_BAG", .part = .attribute_bag },
     });
 }
 

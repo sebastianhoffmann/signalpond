@@ -18,6 +18,7 @@ pub fn build(b: *std.Build) void {
     options.addOption([]const u8, "scope_detail_html", @embedFile("web/scope_detail.html"));
     options.addOption([]const u8, "logs_html", @embedFile("web/logs.html"));
     options.addOption([]const u8, "log_list_item_html", @embedFile("web/log_list_item.html"));
+    options.addOption([]const u8, "log_detail_html", @embedFile("web/log_detail.html"));
     options.addOption([]const u8, "metrics_html", @embedFile("web/metrics.html"));
     options.addOption([]const u8, "metric_list_item_html", @embedFile("web/metric_list_item.html"));
     options.addOption([]const u8, "metric_detail_html", @embedFile("web/metric_detail.html"));

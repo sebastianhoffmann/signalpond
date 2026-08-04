@@ -277,6 +277,27 @@ async function openResource(opener) {
   }
 }
 
+async function openLog(opener) {
+  const sequence = opener.dataset.logSequence;
+  const slot = document.querySelector("#log-modal-slot");
+  if (!slot || !/^[1-9][0-9]*$/.test(sequence ?? "")) return;
+
+  try {
+    const response = await fetch(`/partials/logs/${encodeURIComponent(sequence)}`, {
+      headers: { Accept: "text/html" },
+      cache: "no-store",
+    });
+    if (!response.ok) return;
+    slot.innerHTML = await response.text();
+    const dialog = slot.querySelector("#log-dialog");
+    if (!dialog) return;
+    formatTimestamps(dialog);
+    dialog.showModal();
+  } catch {
+    // Keep the log list usable when a retained entry disappears mid-request.
+  }
+}
+
 async function openScope(opener) {
   const scopeId = opener.dataset.scopeId;
   const slot = document.querySelector("#scope-modal-slot");
@@ -328,15 +349,20 @@ document.addEventListener("click", (event) => {
     openScope(scopeOpener);
     return;
   }
+  const resourceOpener = target?.closest("[data-resource-open]");
+  if (resourceOpener) {
+    event.preventDefault();
+    openResource(resourceOpener);
+    return;
+  }
   const metricOpener = target?.closest("[data-metric-open]");
   if (metricOpener) {
     openMetric(metricOpener);
     return;
   }
-  const resourceOpener = target?.closest("[data-resource-open]");
-  if (resourceOpener) {
-    event.preventDefault();
-    openResource(resourceOpener);
+  const logOpener = target?.closest("[data-log-open]");
+  if (logOpener) {
+    openLog(logOpener);
     return;
   }
   const traceOpener = target?.closest("[data-trace-open]");
@@ -345,6 +371,12 @@ document.addEventListener("click", (event) => {
 
 document.addEventListener("keydown", (event) => {
   if (event.target instanceof Element && event.target.closest("[data-resource-open], [data-scope-open]")) return;
+  const logTarget = event.target instanceof Element ? event.target.closest("[data-log-open]") : null;
+  if (logTarget && (event.key === "Enter" || event.key === " ")) {
+    event.preventDefault();
+    openLog(logTarget);
+    return;
+  }
   const metricTarget = event.target instanceof Element ? event.target.closest("[data-metric-open]") : null;
   if (metricTarget && (event.key === "Enter" || event.key === " ")) {
     event.preventDefault();

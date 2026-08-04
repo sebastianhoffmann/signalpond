@@ -29,6 +29,7 @@ const AfterWrite = enum { close, keep_alive, read_body, html_next, css_next };
 const HtmlRenderState = union(enum) {
     none,
     logs: log_storage.RenderState,
+    log_detail: log_storage.DetailRenderState,
     traces: trace_storage.RenderState,
     trace_detail: trace_storage.DetailRenderState,
     resource_detail: resource_storage.RenderState,
@@ -325,6 +326,13 @@ pub const Server = struct {
         } else if (std.mem.eql(u8, head.target, "/partials/status")) {
             self.discardInput(index, head_len, 0);
             if (send_body) self.prepareStatusPartial(index, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+        } else if (parseLogDetailTarget(head.target)) |sequence| {
+            self.discardInput(index, head_len, 0);
+            const state = log_storage.beginDetail(&self.logs_store, sequence) orelse {
+                self.preparePlain(index, "404 Not Found", "log entry not retained\n", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+                return;
+            };
+            if (send_body) self.prepareLogDetail(index, state, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
         } else if (parseTraceDetailTarget(head.target)) |trace_id| {
             self.discardInput(index, head_len, 0);
             const state = trace_storage.beginDetail(&self.traces_store, trace_id) orelse {
@@ -636,6 +644,17 @@ pub const Server = struct {
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
+    fn prepareLogDetail(self: *Server, index: usize, state: log_storage.DetailRenderState, keep_alive: bool) void {
+        const output = self.outputBuffer(index);
+        var writer: std.Io.Writer = .fixed(output);
+        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
+        const conn = &self.connections[index];
+        conn.html_render_state = .{ .log_detail = state };
+        conn.html_finished = false;
+        conn.asset_generation = self.assets.generation;
+        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
+    }
+
     fn prepareResourceDetail(self: *Server, index: usize, resource_id: u8, keep_alive: bool) void {
         const output = self.outputBuffer(index);
         var writer: std.Io.Writer = .fixed(output);
@@ -683,8 +702,16 @@ pub const Server = struct {
         switch (conn.html_render_state) {
             .none => return self.closeConnection(index),
             .logs => {
-                const result = log_storage.renderPage(&self.logs_store, &self.assets, &conn.html_render_state.logs, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = log_storage.renderPage(&self.logs_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.logs, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("template rendering failed: {t}\n", .{err});
+                    return self.closeConnection(index);
+                };
+                length = result.length;
+                done = result.done;
+            },
+            .log_detail => {
+                const result = log_storage.renderDetail(&self.logs_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.log_detail, output[payload_offset .. output.len - 2]) catch |err| {
+                    std.debug.print("log detail template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
                 length = result.length;
@@ -1067,6 +1094,15 @@ fn parseTraceDetailTarget(target: []const u8) ?[16]u8 {
     return trace_id;
 }
 
+fn parseLogDetailTarget(target: []const u8) ?u64 {
+    const prefix = "/partials/logs/";
+    if (!std.mem.startsWith(u8, target, prefix)) return null;
+    const raw = target[prefix.len..];
+    if (raw.len == 0 or raw.len > 20) return null;
+    const sequence = std.fmt.parseInt(u64, raw, 10) catch return null;
+    return if (sequence == 0) null else sequence;
+}
+
 fn parseResourceDetailTarget(target: []const u8) ?u8 {
     const prefix = "/partials/resources/";
     if (!std.mem.startsWith(u8, target, prefix)) return null;
@@ -1148,6 +1184,14 @@ test "resource detail target requires a nonzero byte id" {
     try std.testing.expect(parseResourceDetailTarget("/partials/resources/0") == null);
     try std.testing.expect(parseResourceDetailTarget("/partials/resources/256") == null);
     try std.testing.expect(parseResourceDetailTarget("/partials/resources/1/more") == null);
+}
+
+test "log detail target requires a nonzero sequence" {
+    try std.testing.expectEqual(@as(?u64, 1), parseLogDetailTarget("/partials/logs/1"));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), parseLogDetailTarget("/partials/logs/18446744073709551615"));
+    try std.testing.expect(parseLogDetailTarget("/partials/logs/0") == null);
+    try std.testing.expect(parseLogDetailTarget("/partials/logs/not-a-sequence") == null);
+    try std.testing.expect(parseLogDetailTarget("/partials/logs/1/more") == null);
 }
 
 test "scope detail target requires a nonzero byte id" {

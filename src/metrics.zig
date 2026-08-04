@@ -254,17 +254,6 @@ pub const Store = struct {
         };
     }
 
-    fn newestSeriesBefore(self: *const Store, before_sequence: u64) ?SeriesView {
-        var selected: ?types.Handle = null;
-        var selected_sequence: u64 = 0;
-        for (self.series, 0..) |series, slot| {
-            if (!series.occupied or series.point_count == 0 or series.last_sequence >= before_sequence or series.last_sequence <= selected_sequence) continue;
-            selected = .{ .slot = @intCast(slot), .generation = series.generation };
-            selected_sequence = series.last_sequence;
-        }
-        return self.seriesView(selected orelse return null);
-    }
-
     fn findOrCreateSeries(self: *Store, key: [16]u8, metadata: []const u8, input: Input) !types.Handle {
         if (self.lookupSeries(key)) |handle| return handle;
 
@@ -362,7 +351,7 @@ pub const Store = struct {
 const PagePhase = enum { layout_before_main, metrics_before_loop, records, gap, metrics_after_loop, layout_after_main, done };
 
 pub const RenderState = struct {
-    before_sequence: u64 = std.math.maxInt(u64),
+    series_slot: usize = 0,
     current: ?types.Handle = null,
     page_phase: PagePhase = .layout_before_main,
     layout_part: usize = 0,
@@ -388,12 +377,20 @@ pub fn renderPage(store: *const Store, resource_registry: *const resources.Regis
         },
         .records => {
             if (state.current == null) {
-                const series = store.newestSeriesBefore(state.before_sequence) orelse {
+                while (state.series_slot < store.series.len) {
+                    const slot = state.series_slot;
+                    state.series_slot += 1;
+                    const descriptor = &store.series[slot];
+                    if (!descriptor.occupied or descriptor.point_count == 0) continue;
+                    const handle: types.Handle = .{ .slot = @intCast(slot), .generation = descriptor.generation };
+                    if (store.seriesView(handle) == null) continue;
+                    state.current = handle;
+                    break;
+                }
+                if (state.current == null) {
                     state.page_phase = .metrics_after_loop;
                     continue;
-                };
-                state.current = series.handle;
-                state.before_sequence = series.descriptor.last_sequence;
+                }
                 state.item_part = 0;
                 state.source_index = 0;
             }
@@ -953,6 +950,39 @@ test "metric store deduplicates series metadata across points" {
     try std.testing.expect(store.get(first).?.parts.item.len < common.point.len + 5);
 }
 
+test "metric series occupy arrival-order slots without moving on update" {
+    var metadata: [64 * 1024]u8 = undefined;
+    var store = try Store.init(&metadata, std.heap.pageSize());
+    defer store.deinit();
+    const first: Input = .{
+        .resource_id = 1,
+        .scope_id = 1,
+        .name = "first",
+        .description = "",
+        .unit = "1",
+        .point = "\x31\x01\x00\x00\x00\x00\x00\x00\x00",
+        .timestamp = 1,
+        .start_timestamp = 0,
+        .kind = 1,
+        .temporality = 0,
+        .monotonic = false,
+    };
+    _ = try store.insert(first);
+    var second = first;
+    second.name = "second";
+    second.timestamp = 2;
+    _ = try store.insert(second);
+    var update = first;
+    update.point = "\x31\x03\x00\x00\x00\x00\x00\x00\x00";
+    update.timestamp = 3;
+    _ = try store.insert(update);
+
+    const first_series = store.seriesView(.{ .slot = 0, .generation = store.series[0].generation }).?;
+    try std.testing.expectEqualStrings("first", normalized.findField(first_series.metadata, .name));
+    const second_series = store.seriesView(.{ .slot = 1, .generation = store.series[1].generation }).?;
+    try std.testing.expectEqualStrings("second", normalized.findField(second_series.metadata, .name));
+}
+
 test "metric page renders preprocessed layout and point template" {
     var registries = try TestRegistries.init();
     defer registries.deinit();
@@ -996,13 +1026,13 @@ test "metric page renders preprocessed layout and point template" {
     try std.testing.expect(std.mem.indexOf(u8, rendered, "<title>Monit metrics</title>") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "request.&lt;duration&gt;") != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "request.&lt;duration&gt;"));
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "duration &amp; latency") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "duration &amp; latency") == null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, ">api<") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "data-resource-open") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, ">meter<") == null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, ">Sum<") == null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "data-timestamp-part=\"time\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "data-timestamp-part=\"date\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, ">2</td>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "data-timestamp-part") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, ">2 s</td>") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "##") == null);
     try std.testing.expect(std.mem.endsWith(u8, rendered, "</html>\n"));
 }

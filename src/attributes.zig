@@ -119,6 +119,13 @@ pub fn encodeProtobuf(input: []const u8, sink: anytype) !struct { key: ?KnownKey
     return .{ .key = key, .integer = integer };
 }
 
+pub fn encodeAnyValueDisplay(input: []const u8, sink: anytype) !ValueType {
+    const selected = try selectAnyValue(input);
+    const value_type = valueType(selected);
+    if (selected) |field| try writeValueDisplay(field, value_type, sink);
+    return value_type;
+}
+
 pub fn protobufKnownKey(input: []const u8) !?KnownKey {
     return knownKey((try protobufAttributeParts(input)).key);
 }
