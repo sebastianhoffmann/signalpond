@@ -218,9 +218,35 @@ async function openResource(opener) {
   }
 }
 
+async function openScope(opener) {
+  const scopeId = opener.dataset.scopeId;
+  const slot = document.querySelector("#scope-modal-slot");
+  if (!slot || !/^(?:[1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$/.test(scopeId ?? "")) return;
+
+  try {
+    const response = await fetch(`/partials/scopes/${encodeURIComponent(scopeId)}`, {
+      headers: { Accept: "text/html" },
+      cache: "no-store",
+    });
+    if (!response.ok) return;
+    slot.innerHTML = await response.text();
+    const dialog = slot.querySelector("#scope-dialog");
+    if (!dialog) return;
+    dialog.showModal();
+  } catch {
+    // Keep the originating trace dialog usable when loading fails.
+  }
+}
+
 document.addEventListener("click", (event) => {
   const target = event.target instanceof Element ? event.target : null;
   if (target?.closest("[data-status-open]")) openStatus();
+  const scopeOpener = target?.closest("[data-scope-open]");
+  if (scopeOpener) {
+    event.preventDefault();
+    openScope(scopeOpener);
+    return;
+  }
   const resourceOpener = target?.closest("[data-resource-open]");
   if (resourceOpener) {
     event.preventDefault();

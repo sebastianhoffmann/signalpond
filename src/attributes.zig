@@ -123,6 +123,15 @@ pub fn protobufKnownKey(input: []const u8) !?KnownKey {
     return knownKey((try protobufAttributeParts(input)).key);
 }
 
+pub fn protobufSemanticHash(input: []const u8) ![2]u64 {
+    const parts = try protobufAttributeParts(input);
+    const selected = try selectAnyValue(parts.value);
+    return .{
+        semanticAttributeHash(0x7692_2559_2ca3_4517, parts.key, selected),
+        semanticAttributeHash(0xb873_d10c_4e96_a25f, parts.key, selected),
+    };
+}
+
 pub fn decode(payload: []const u8) !Attribute {
     if (payload.len < 2) return error.InvalidAttribute;
     var offset: usize = 0;
@@ -185,7 +194,7 @@ pub fn resourceIdentity(input: []const u8) !ResourceIdentity {
                 else => {},
             };
         };
-        const attribute_hash = semanticAttributeHash(parts.key, selected);
+        const attribute_hash = semanticAttributeHash(0x7692_2559_2ca3_4517, parts.key, selected);
         sum +%= attribute_hash;
         xor ^= std.math.rotl(u64, attribute_hash, @as(u6, @intCast(attribute_hash & 63)));
     }
@@ -222,8 +231,8 @@ fn protobufAttributeParts(input: []const u8) !ProtobufAttributeParts {
     return result;
 }
 
-fn semanticAttributeHash(key: []const u8, selected: ?protobuf.Field) u64 {
-    var hash = std.hash.Wyhash.init(0x7692_2559_2ca3_4517);
+fn semanticAttributeHash(seed: u64, key: []const u8, selected: ?protobuf.Field) u64 {
+    var hash = std.hash.Wyhash.init(seed);
     if (knownKey(key)) |known| hash.update(&.{@intFromEnum(known)}) else hash.update(key);
     if (selected) |field| {
         hash.update(&.{@intCast(field.number)});

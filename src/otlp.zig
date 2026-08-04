@@ -21,6 +21,7 @@ pub const Item = struct {
     signal: Signal,
     resource: []const u8,
     scope: []const u8,
+    scope_schema_url: []const u8 = &.{},
     record: []const u8,
     auxiliary: []const u8 = &.{},
     timestamp: u64 = 0,
@@ -376,22 +377,24 @@ fn visitResourceGroup(signal: Signal, input: []const u8, visitor: anytype) !void
 
 fn visitScopeGroup(signal: Signal, resource: []const u8, input: []const u8, visitor: anytype) !void {
     var scope: []const u8 = &.{};
+    var schema_url: []const u8 = &.{};
     var first = protobuf.Reader.init(input);
     while (try first.next()) |field| {
         if (field.number == 1 and field.wire() == .bytes) scope = field.value.bytes;
+        if (field.number == 3 and field.wire() == .bytes) schema_url = field.value.bytes;
     }
     var reader = protobuf.Reader.init(input);
     while (try reader.next()) |field| {
         if (field.number != 2 or field.wire() != .bytes) continue;
         switch (signal) {
-            .logs => try visitor.onItem(logItem(resource, scope, field.value.bytes)),
-            .traces => try visitor.onItem(spanItem(resource, scope, field.value.bytes)),
-            .metrics => try visitMetric(resource, scope, field.value.bytes, visitor),
+            .logs => try visitor.onItem(logItem(resource, scope, schema_url, field.value.bytes)),
+            .traces => try visitor.onItem(spanItem(resource, scope, schema_url, field.value.bytes)),
+            .metrics => try visitMetric(resource, scope, schema_url, field.value.bytes, visitor),
         }
     }
 }
 
-fn visitMetric(resource: []const u8, scope: []const u8, metric: []const u8, visitor: anytype) !void {
+fn visitMetric(resource: []const u8, scope: []const u8, schema_url: []const u8, metric: []const u8, visitor: anytype) !void {
     var reader = protobuf.Reader.init(metric);
     while (try reader.next()) |field| {
         if (field.wire() != .bytes) continue;
@@ -406,13 +409,15 @@ fn visitMetric(resource: []const u8, scope: []const u8, metric: []const u8, visi
         var points = protobuf.Reader.init(field.value.bytes);
         while (try points.next()) |point| {
             if (point.number != 1 or point.wire() != .bytes) continue;
-            try visitor.onItem(pointItem(resource, scope, metric, point.value.bytes, kind));
+            var item = pointItem(resource, scope, metric, point.value.bytes, kind);
+            item.scope_schema_url = schema_url;
+            try visitor.onItem(item);
         }
     }
 }
 
-fn logItem(resource: []const u8, scope: []const u8, record: []const u8) Item {
-    var result: Item = .{ .signal = .logs, .resource = resource, .scope = scope, .record = record };
+fn logItem(resource: []const u8, scope: []const u8, schema_url: []const u8, record: []const u8) Item {
+    var result: Item = .{ .signal = .logs, .resource = resource, .scope = scope, .scope_schema_url = schema_url, .record = record };
     var reader = protobuf.Reader.init(record);
     while (reader.next() catch null) |field| switch (field.number) {
         1 => if (field.wire() == .fixed64) {
@@ -431,8 +436,8 @@ fn logItem(resource: []const u8, scope: []const u8, record: []const u8) Item {
     return result;
 }
 
-fn spanItem(resource: []const u8, scope: []const u8, record: []const u8) Item {
-    var result: Item = .{ .signal = .traces, .resource = resource, .scope = scope, .record = record };
+fn spanItem(resource: []const u8, scope: []const u8, schema_url: []const u8, record: []const u8) Item {
+    var result: Item = .{ .signal = .traces, .resource = resource, .scope = scope, .scope_schema_url = schema_url, .record = record };
     var reader = protobuf.Reader.init(record);
     while (reader.next() catch null) |field| switch (field.number) {
         1 => if (field.wire() == .bytes) copyId(16, &result.key, field.value.bytes),
@@ -584,7 +589,7 @@ test "stock exporter metric points enter deduplicated metric storage" {
         fn onItem(self: *@This(), item: Item) !void {
             _ = try self.store.insert(.{
                 .resource_id = 1,
-                .scope = item.scope,
+                .scope_id = 1,
                 .name = item.metric_name,
                 .description = item.metric_description,
                 .unit = item.metric_unit,
@@ -611,6 +616,7 @@ test "stock exporter spans enter normalized trace storage" {
     const trace_storage = @import("traces.zig");
     const normalized_span = @import("normalized_span.zig");
     const resource_storage = @import("resources.zig");
+    const scope_storage = @import("scopes.zig");
     const fixtures = @import("otlp_dotnet_fixture");
     var metadata: [64 * 1024]u8 = undefined;
     var trace_store = try trace_storage.Store.init(&metadata, std.heap.pageSize());
@@ -618,15 +624,19 @@ test "stock exporter spans enter normalized trace storage" {
     const resource_memory = try std.testing.allocator.alloc(u8, resource_storage.memoryCapacity());
     defer std.testing.allocator.free(resource_memory);
     var resources = try resource_storage.Registry.init(resource_memory);
+    const scope_memory = try std.testing.allocator.alloc(u8, scope_storage.memoryCapacity());
+    defer std.testing.allocator.free(scope_memory);
+    var scopes = try scope_storage.Registry.init(scope_memory);
 
     const Sink = struct {
         store: *trace_storage.Store,
         resources: *resource_storage.Registry,
+        scopes: *scope_storage.Registry,
 
         fn onItem(self: *@This(), item: Item) !void {
             _ = try self.store.insert(.{
                 .resource_id = try self.resources.resolve(item.resource),
-                .scope = item.scope,
+                .scope_id = try self.scopes.resolve(item.scope, item.scope_schema_url),
                 .record = item.record,
                 .trace_id = item.key,
                 .span_id = item.secondary,
@@ -637,19 +647,21 @@ test "stock exporter spans enter normalized trace storage" {
             });
         }
     };
-    var sink: Sink = .{ .store = &trace_store, .resources = &resources };
+    var sink: Sink = .{ .store = &trace_store, .resources = &resources, .scopes = &scopes };
     try visitItems(.traces, fixtures.traces, &sink);
 
     try std.testing.expectEqual(@as(usize, 1), trace_store.count);
     const view = trace_store.get(trace_store.newestHandle().?).?;
     try std.testing.expectEqualStrings("stock-dotnet-span", normalized_span.findField(view.blob, .name));
+    try std.testing.expectEqualStrings("", normalized_span.findField(view.blob, .scope_name));
+    try std.testing.expectEqualStrings("monit-smoke", scopes.get(view.descriptor.scope_id).name);
     try std.testing.expect(view.blob.len < fixtures.traces.len);
     try std.testing.expectEqualStrings("unknown_service:monit-dotnet-smoke", resources.get(view.descriptor.resource_id).service_name);
 }
 
 test "span item extracts parent span id" {
     const record = [_]u8{ 0x22, 0x08, 1, 2, 3, 4, 5, 6, 7, 8 };
-    const item = spanItem(&.{}, &.{}, &record);
+    const item = spanItem(&.{}, &.{}, &.{}, &record);
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &item.parent_span_id);
 }
 

@@ -27,6 +27,9 @@ pub const TraceItemPart = union(enum) {
     service_name,
     service_instance,
     resource_id,
+    scope_id,
+    scope_name,
+    scope_version,
     status,
     http_status,
     http_method,
@@ -53,6 +56,15 @@ pub const ResourceDetailPart = union(enum) {
     service_name,
     service_instance,
     service_version,
+    attribute_bag,
+};
+
+pub const ScopeDetailPart = union(enum) {
+    blob: []const u8,
+    scope_id,
+    scope_name,
+    scope_version,
+    schema_url,
     attribute_bag,
 };
 
@@ -204,6 +216,7 @@ pub const Assets = struct {
     trace_detail: Template(TraceDetailPart) = .{},
     trace_detail_span: Template(TraceItemPart) = .{},
     resource_detail: Template(ResourceDetailPart) = .{},
+    scope_detail: Template(ScopeDetailPart) = .{},
     logs: Template(LogsPart) = .{},
     log_item: Template(LogItemPart) = .{},
     metrics: Template(MetricsPart) = .{},
@@ -226,6 +239,7 @@ pub const Assets = struct {
             try result.ensureTraceDetail();
             try result.ensureTraceDetailSpan();
             try result.ensureResourceDetail();
+            try result.ensureScopeDetail();
             try result.ensureLogs();
             try result.ensureLogItem();
             try result.ensureMetrics();
@@ -245,6 +259,7 @@ pub const Assets = struct {
         self.trace_detail.release(self.allocator);
         self.trace_detail_span.release(self.allocator);
         self.resource_detail.release(self.allocator);
+        self.scope_detail.release(self.allocator);
         self.logs.release(self.allocator);
         self.log_item.release(self.allocator);
         self.metrics.release(self.allocator);
@@ -280,6 +295,7 @@ pub const Assets = struct {
                     self.trace_detail.dirty = true;
                     self.trace_detail_span.dirty = true;
                     self.resource_detail.dirty = true;
+                    self.scope_detail.dirty = true;
                     self.logs.dirty = true;
                     self.log_item.dirty = true;
                     self.metrics.dirty = true;
@@ -396,6 +412,23 @@ pub const Assets = struct {
             return;
         };
         self.resource_detail.replace(self.allocator, source, parts);
+    }
+
+    pub fn ensureScopeDetail(self: *Assets) !void {
+        if (!self.scope_detail.dirty) return;
+        self.scope_detail.dirty = false;
+        const source = self.load("scope_detail.html", build_options.scope_detail_html) catch |err| {
+            if (self.scope_detail.parts.len == 0) return err;
+            reportReloadFailure("scope_detail.html", err);
+            return;
+        };
+        const parts = parseScopeDetail(self.allocator, source) catch |err| {
+            self.allocator.free(source);
+            if (self.scope_detail.parts.len == 0) return err;
+            reportReloadFailure("scope_detail.html", err);
+            return;
+        };
+        self.scope_detail.replace(self.allocator, source, parts);
     }
 
     pub fn ensureLogs(self: *Assets) !void {
@@ -535,6 +568,9 @@ pub const Assets = struct {
         } else if (std.mem.eql(u8, name, "resource_detail.html")) blk: {
             self.resource_detail.dirty = true;
             break :blk true;
+        } else if (std.mem.eql(u8, name, "scope_detail.html")) blk: {
+            self.scope_detail.dirty = true;
+            break :blk true;
         } else if (std.mem.eql(u8, name, "logs.html")) blk: {
             self.logs.dirty = true;
             break :blk true;
@@ -655,6 +691,9 @@ fn parseTraceItem(allocator: std.mem.Allocator, source: []const u8) ![]TraceItem
         .{ .name = "SERVICE_NAME", .part = .service_name },
         .{ .name = "SERVICE_INSTANCE", .part = .service_instance },
         .{ .name = "RESOURCE_ID", .part = .resource_id },
+        .{ .name = "SCOPE_ID", .part = .scope_id },
+        .{ .name = "SCOPE_NAME", .part = .scope_name },
+        .{ .name = "SCOPE_VERSION", .part = .scope_version },
         .{ .name = "STATUS", .part = .status },
         .{ .name = "HTTP_STATUS", .part = .http_status },
         .{ .name = "HTTP_METHOD", .part = .http_method },
@@ -677,6 +716,16 @@ fn parseResourceDetail(allocator: std.mem.Allocator, source: []const u8) ![]Reso
         .{ .name = "SERVICE_NAME", .part = .service_name },
         .{ .name = "SERVICE_INSTANCE", .part = .service_instance },
         .{ .name = "SERVICE_VERSION", .part = .service_version },
+        .{ .name = "ATTRIBUTE_BAG", .part = .attribute_bag },
+    });
+}
+
+fn parseScopeDetail(allocator: std.mem.Allocator, source: []const u8) ![]ScopeDetailPart {
+    return parseParts(ScopeDetailPart, allocator, source, &.{
+        .{ .name = "SCOPE_ID", .part = .scope_id },
+        .{ .name = "SCOPE_NAME", .part = .scope_name },
+        .{ .name = "SCOPE_VERSION", .part = .scope_version },
+        .{ .name = "SCHEMA_URL", .part = .schema_url },
         .{ .name = "ATTRIBUTE_BAG", .part = .attribute_bag },
     });
 }

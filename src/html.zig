@@ -55,10 +55,4 @@ pub fn copyHex(source: []const u8, source_index: *usize, output: []u8, length: *
     return true;
 }
 
-pub const resource_heading = "</pre><h3>resource protobuf</h3><pre>";
-pub const scope_heading = "</pre><h3>scope protobuf</h3><pre>";
-pub const item_heading = "</pre><h3>item protobuf</h3><pre>";
-pub const record_end = "</pre></article><hr>";
 pub const eviction_gap_before_record = "<p data-eviction-gap>Entry evicted while this page was streaming.</p>";
-pub const eviction_gap = "</pre></article><p data-eviction-gap>Entry evicted while this page was streaming.</p>";
-pub const layout_end = "</main></body></html>";

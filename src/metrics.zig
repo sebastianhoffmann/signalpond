@@ -13,6 +13,7 @@ pub const SeriesDescriptor = struct {
     occupied: bool = false,
     key: [16]u8 = @splat(0),
     resource_id: u8 = 0,
+    scope_id: u8 = 0,
     kind: u8 = 0,
     temporality: u8 = 0,
     monotonic: bool = false,
@@ -41,7 +42,7 @@ const IndexEntry = struct {
 
 pub const Input = struct {
     resource_id: u8,
-    scope: []const u8,
+    scope_id: u8,
     name: []const u8,
     description: []const u8,
     unit: []const u8,
@@ -112,12 +113,12 @@ pub const Store = struct {
         }
         var metadata_buffer: [max_series_metadata]u8 = undefined;
         var metadata_writer: MetadataWriter = .{ .bytes = &metadata_buffer };
-        normalized.encode(input.scope, input.name, input.description, input.unit, input.point, input.kind, &metadata_writer) catch |err| {
+        normalized.encode(input.name, input.description, input.unit, input.point, input.kind, &metadata_writer) catch |err| {
             self.rejected +|= 1;
             return err;
         };
         const metadata = metadata_buffer[0..metadata_writer.length];
-        const key = try normalized.seriesKey(input.resource_id, input.kind, input.temporality, input.monotonic, metadata);
+        const key = try normalized.seriesKey(input.resource_id, input.scope_id, input.kind, input.temporality, input.monotonic, metadata);
         const series_handle = try self.findOrCreateSeries(key, metadata, input);
         while (self.count == self.points.len or !self.payloads.canAllocate(input.point.len))
             self.evictOldest();
@@ -159,7 +160,7 @@ pub const Store = struct {
             .descriptor = point,
             .parts = .{
                 .resource = std.mem.asBytes(&series.resource_id),
-                .scope = metadata,
+                .scope = std.mem.asBytes(&series.scope_id),
                 .item = self.payloads.readable(point.payload),
                 .auxiliary = metadata,
             },
@@ -244,6 +245,7 @@ pub const Store = struct {
             .occupied = true,
             .key = key,
             .resource_id = input.resource_id,
+            .scope_id = input.scope_id,
             .kind = input.kind,
             .temporality = input.temporality,
             .monotonic = input.monotonic,
@@ -418,8 +420,8 @@ fn renderMetricItem(store: *const Store, parts: []const templates.MetricItemPart
             .temporality => copyDecimal(series.temporality, state, output, length),
             .monotonic => html.copyBytes(if (series.monotonic) "true" else "false", &state.source_index, output, length),
             .series_key => html.copyHex(&view.descriptor.series_key, &state.source_index, output, length),
-            .resource_hex => html.copyHex(std.mem.asBytes(&series.resource_id), &state.source_index, output, length),
-            .scope_hex => html.copyHex(normalized.findField(metadata, .scope_name), &state.source_index, output, length),
+            .resource_hex => copyDecimal(series.resource_id, state, output, length),
+            .scope_hex => copyDecimal(series.scope_id, state, output, length),
             .point_hex => html.copyHex(view.parts.item, &state.source_index, output, length),
         };
         if (!complete) return false;
@@ -510,7 +512,7 @@ test "metric store deduplicates series metadata across points" {
     defer store.deinit();
     const common: Input = .{
         .resource_id = 7,
-        .scope = &.{},
+        .scope_id = 0,
         .name = "request.duration",
         .description = "duration",
         .unit = "s",
@@ -538,7 +540,7 @@ test "metric page renders preprocessed layout and point template" {
     defer store.deinit();
     _ = try store.insert(.{
         .resource_id = 0xab,
-        .scope = &.{},
+        .scope_id = 0,
         .name = "request.<duration>",
         .description = "duration & latency",
         .unit = "s",
@@ -576,7 +578,7 @@ test "resource identity and point attributes participate in series identity" {
     defer store.deinit();
     const base: Input = .{
         .resource_id = 1,
-        .scope = &.{},
+        .scope_id = 0,
         .name = "requests",
         .description = "",
         .unit = "{request}",
@@ -603,7 +605,7 @@ test "known metric attribute aliases share a series" {
     defer store.deinit();
     const old_semconv: Input = .{
         .resource_id = 1,
-        .scope = &.{},
+        .scope_id = 0,
         .name = "requests",
         .description = "",
         .unit = "{request}",
@@ -631,7 +633,7 @@ test "metric eviction terminates the retained chronological chain" {
     point[2] = 0x07;
     for (0..5) |_| _ = try store.insert(.{
         .resource_id = 1,
-        .scope = &.{},
+        .scope_id = 0,
         .name = "metric",
         .description = "",
         .unit = "1",

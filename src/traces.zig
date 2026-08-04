@@ -2,13 +2,14 @@ const std = @import("std");
 const html = @import("html.zig");
 const normalized = @import("normalized_span.zig");
 const resources = @import("resources.zig");
+const scopes = @import("scopes.zig");
 const ringbuffer = @import("ringbuffer.zig");
 const templates = @import("templates.zig");
 const types = @import("storage_types.zig");
 
 pub const Input = struct {
     resource_id: u8 = 0,
-    scope: []const u8,
+    scope_id: u8 = 0,
     record: []const u8,
     trace_id: [16]u8,
     span_id: [8]u8,
@@ -35,6 +36,7 @@ pub const Descriptor = struct {
     status: u8 = 0,
     http_status: u16 = 0,
     resource_id: u8 = 0,
+    scope_id: u8 = 0,
 };
 
 const IndexEntry = struct {
@@ -90,7 +92,7 @@ pub const Store = struct {
         const resource_id = input.resource_id;
         if (self.count == self.descriptors.len) self.evictOldest();
         var writer: PayloadWriter = .{ .store = self, .start = self.payload_write_offset };
-        const extracted = normalized.encode(input.scope, input.record, &writer) catch |err| {
+        const extracted = normalized.encodeSpan(input.record, &writer) catch |err| {
             self.rejected +|= 1;
             return err;
         };
@@ -119,6 +121,7 @@ pub const Store = struct {
             .status = extracted.status,
             .http_status = extracted.http_status,
             .resource_id = resource_id,
+            .scope_id = input.scope_id,
         };
         self.payload_write_offset +%= @intCast(writer.length);
         self.payload_used += writer.length;
@@ -347,7 +350,7 @@ pub fn beginPage(store: *const Store) RenderState {
     return .{ .next = store.newestRootHandle() };
 }
 
-pub fn renderPage(store: *const Store, registry: *const resources.Registry, assets: *templates.Assets, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
+pub fn renderPage(store: *const Store, registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
     var length: usize = 0;
     while (length < output.len and state.page_phase != .done) switch (state.page_phase) {
         .layout_before_main, .layout_after_main => {
@@ -375,7 +378,7 @@ pub fn renderPage(store: *const Store, registry: *const resources.Registry, asse
                 state.source_index = 0;
             }
             try assets.ensureTraceItem();
-            if (!try renderTraceItem(store, registry, assets.trace_item.parts, state, output, &length)) break;
+            if (!try renderTraceItem(store, registry, scope_registry, assets.trace_item.parts, state, output, &length)) break;
         },
         .gap => {
             if (!html.copyBytes(html.eviction_gap_before_record, &state.source_index, output, &length)) break;
@@ -423,13 +426,14 @@ fn renderTracesTemplate(parts: []const templates.TracesPart, state: *RenderState
     return true;
 }
 
-fn renderTraceItem(store: *const Store, registry: *const resources.Registry, parts: []const templates.TraceItemPart, state: *RenderState, output: []u8, length: *usize) !bool {
+fn renderTraceItem(store: *const Store, registry: *const resources.Registry, scope_registry: *const scopes.Registry, parts: []const templates.TraceItemPart, state: *RenderState, output: []u8, length: *usize) !bool {
     const view = store.get(state.current orelse return false) orelse {
         state.source_index = 0;
         state.page_phase = .gap;
         return true;
     };
     const resource = registry.get(view.descriptor.resource_id);
+    const scope = scope_registry.get(view.descriptor.scope_id);
     while (state.item_part < parts.len) {
         const complete = switch (parts[state.item_part]) {
             .blob => |blob| html.copyBytes(blob, &state.source_index, output, length),
@@ -442,6 +446,9 @@ fn renderTraceItem(store: *const Store, registry: *const resources.Registry, par
             .service_name => html.copyEscaped(resource.service_name, &state.source_index, output, length),
             .service_instance => html.copyEscaped(resource.service_instance, &state.source_index, output, length),
             .resource_id => copyDecimal(view.descriptor.resource_id, state, output, length),
+            .scope_id => copyDecimal(view.descriptor.scope_id, state, output, length),
+            .scope_name => html.copyEscaped(scope.name, &state.source_index, output, length),
+            .scope_version => html.copyEscaped(scope.version, &state.source_index, output, length),
             .status => html.copyEscaped(statusName(view.descriptor.status), &state.source_index, output, length),
             .http_status => copyPageOptionalDecimal(view.descriptor.http_status, state, output, length),
             .http_method, .http_route, .db_system, .db_operation, .db_namespace, .db_query, .attribute_bags => true,
@@ -488,7 +495,7 @@ pub fn beginDetail(store: *const Store, trace_id: [16]u8) ?DetailRenderState {
     return .{ .next = store.lookup(trace_id) orelse return null };
 }
 
-pub fn renderDetail(store: *const Store, registry: *const resources.Registry, assets: *templates.Assets, state: *DetailRenderState, output: []u8) !struct { length: usize, done: bool } {
+pub fn renderDetail(store: *const Store, registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *DetailRenderState, output: []u8) !struct { length: usize, done: bool } {
     var length: usize = 0;
     while (length < output.len and state.phase != .done) switch (state.phase) {
         .template_before_loop, .template_after_loop => {
@@ -514,7 +521,7 @@ pub fn renderDetail(store: *const Store, registry: *const resources.Registry, as
                 state.attribute_current = 0;
             }
             try assets.ensureTraceDetailSpan();
-            if (!try renderDetailSpan(store, registry, assets.trace_detail_span.parts, state, output, &length)) break;
+            if (!try renderDetailSpan(store, registry, scope_registry, assets.trace_detail_span.parts, state, output, &length)) break;
         },
         .gap => {
             if (!html.copyBytes(html.eviction_gap_before_record, &state.source_index, output, &length)) break;
@@ -544,13 +551,14 @@ fn renderDetailTemplate(parts: []const templates.TraceDetailPart, state: *Detail
     return true;
 }
 
-fn renderDetailSpan(store: *const Store, registry: *const resources.Registry, parts: []const templates.TraceItemPart, state: *DetailRenderState, output: []u8, length: *usize) !bool {
+fn renderDetailSpan(store: *const Store, registry: *const resources.Registry, scope_registry: *const scopes.Registry, parts: []const templates.TraceItemPart, state: *DetailRenderState, output: []u8, length: *usize) !bool {
     const view = store.get(state.current orelse return false) orelse {
         state.source_index = 0;
         state.phase = .gap;
         return true;
     };
     const resource = registry.get(view.descriptor.resource_id);
+    const scope = scope_registry.get(view.descriptor.scope_id);
     while (state.item_part < parts.len) {
         const complete = switch (parts[state.item_part]) {
             .blob => |blob| html.copyBytes(blob, &state.source_index, output, length),
@@ -563,6 +571,9 @@ fn renderDetailSpan(store: *const Store, registry: *const resources.Registry, pa
             .service_name => html.copyEscaped(resource.service_name, &state.source_index, output, length),
             .service_instance => html.copyEscaped(resource.service_instance, &state.source_index, output, length),
             .resource_id => copyDetailDecimal(view.descriptor.resource_id, state, output, length),
+            .scope_id => copyDetailDecimal(view.descriptor.scope_id, state, output, length),
+            .scope_name => html.copyEscaped(scope.name, &state.source_index, output, length),
+            .scope_version => html.copyEscaped(scope.version, &state.source_index, output, length),
             .status => html.copyEscaped(statusName(view.descriptor.status), &state.source_index, output, length),
             .http_status => copyOptionalDecimal(view.descriptor.http_status, state, output, length),
             .http_method => html.copyEscaped(attributeValue(view.blob, .span_attribute, &.{ "http.request.method", "http.method" }), &state.source_index, output, length),
@@ -615,7 +626,7 @@ fn renderAttributeBags(span_blob: []const u8, state: *DetailRenderState, output:
             while (try iterator.next()) |field| {
                 const current = state.attribute_offset;
                 state.attribute_offset = iterator.offset;
-                if (field.tag != .scope_attribute and field.tag != .span_attribute) continue;
+                if (field.tag != .span_attribute) continue;
                 state.attribute_current = current;
                 state.attribute_phase = .row_start;
                 break;
@@ -624,7 +635,6 @@ fn renderAttributeBags(span_blob: []const u8, state: *DetailRenderState, output:
         .row_start => {
             const field = try normalizedFieldAt(span_blob, state.attribute_current);
             const prefix = switch (field.tag) {
-                .scope_attribute => "<div class=\"grid grid-cols-[minmax(12rem,1fr)_minmax(16rem,2fr)] gap-4 px-3 py-2\"><div class=\"min-w-0\"><span class=\"mr-2 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-slate-500\">scope</span><code class=\"break-all text-slate-300\">",
                 .span_attribute => "<div class=\"grid grid-cols-[minmax(12rem,1fr)_minmax(16rem,2fr)] gap-4 px-3 py-2\"><div class=\"min-w-0\"><span class=\"mr-2 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-slate-500\">span</span><code class=\"break-all text-slate-300\">",
                 else => return error.InvalidNormalizedSpan,
             };
@@ -693,14 +703,19 @@ fn hashTraceId(trace_id: [16]u8) usize {
 const TestRegistry = struct {
     memory: []u8,
     registry: resources.Registry,
+    scope_memory: []u8,
+    scopes: scopes.Registry,
 
     fn init() !TestRegistry {
         const memory = try std.testing.allocator.alloc(u8, resources.memoryCapacity());
-        return .{ .memory = memory, .registry = try resources.Registry.init(memory) };
+        errdefer std.testing.allocator.free(memory);
+        const scope_memory = try std.testing.allocator.alloc(u8, scopes.memoryCapacity());
+        return .{ .memory = memory, .registry = try resources.Registry.init(memory), .scope_memory = scope_memory, .scopes = try scopes.Registry.init(scope_memory) };
     }
 
     fn deinit(self: *TestRegistry) void {
         std.testing.allocator.free(self.memory);
+        std.testing.allocator.free(self.scope_memory);
         self.* = undefined;
     }
 };
@@ -714,7 +729,7 @@ test "span descriptors retain parentage and per-trace linkage" {
     var parent_id: [8]u8 = @splat(0);
     parent_id[0] = 3;
     const first = try store.insert(.{
-        .scope = &.{},
+        .scope_id = 0,
         .record = "\x2a\x05first",
         .trace_id = trace_id,
         .span_id = @splat(0),
@@ -724,7 +739,7 @@ test "span descriptors retain parentage and per-trace linkage" {
         .kind = 2,
     });
     const second = try store.insert(.{
-        .scope = &.{},
+        .scope_id = 0,
         .record = "\x2a\x06second",
         .trace_id = trace_id,
         .span_id = @splat(0),
@@ -749,7 +764,7 @@ test "span eviction terminates the retained chronological chain" {
     record[1] = 0xe8;
     record[2] = 0x07;
     for (0..5) |_| _ = try store.insert(.{
-        .scope = &.{},
+        .scope_id = 0,
         .record = &record,
         .trace_id = @splat(0),
         .span_id = @splat(0),
@@ -782,7 +797,7 @@ test "trace page renders preprocessed layout and item templates" {
     var root_span_id: [8]u8 = @splat(0);
     root_span_id[0] = 1;
     _ = try store.insert(.{
-        .scope = &.{},
+        .scope_id = 0,
         .record = span,
         .trace_id = trace_id,
         .span_id = root_span_id,
@@ -792,7 +807,7 @@ test "trace page renders preprocessed layout and item templates" {
         .kind = 2,
     });
     _ = try store.insert(.{
-        .scope = &.{},
+        .scope_id = 0,
         .record = "\x2a\x05child",
         .trace_id = trace_id,
         .span_id = @splat(2),
@@ -809,7 +824,7 @@ test "trace page renders preprocessed layout and item templates" {
     var complete_len: usize = 0;
     var chunk: [127]u8 = undefined;
     while (true) {
-        const result = try renderPage(&store, &test_registry.registry, &assets, &state, &chunk);
+        const result = try renderPage(&store, &test_registry.registry, &test_registry.scopes, &assets, &state, &chunk);
         @memcpy(complete[complete_len..][0..result.length], chunk[0..result.length]);
         complete_len += result.length;
         if (result.done) break;
@@ -828,6 +843,7 @@ test "trace detail streams every retained span for one trace" {
     var test_registry = try TestRegistry.init();
     defer test_registry.deinit();
     const resource_id = try test_registry.registry.resolve("\x0a\x25\x0a\x12telemetry.sdk.name\x12\x0f\x0a\x0dopentelemetry");
+    const scope_id = try test_registry.scopes.resolve("\x0a\x1cMicrosoft.AspNetCore.Hosting\x12\x05" ++ "9.0.0", "");
     var metadata: [64 * 1024]u8 = undefined;
     var store = try Store.init(&metadata, std.heap.pageSize());
     defer store.deinit();
@@ -841,7 +857,7 @@ test "trace detail streams every retained span for one trace" {
         "\x7a\x02\x18\x02";
     _ = try store.insert(.{
         .resource_id = resource_id,
-        .scope = &.{},
+        .scope_id = scope_id,
         .record = root_record,
         .trace_id = trace_id,
         .span_id = root_span_id,
@@ -852,7 +868,7 @@ test "trace detail streams every retained span for one trace" {
     });
     _ = try store.insert(.{
         .resource_id = resource_id,
-        .scope = &.{},
+        .scope_id = scope_id,
         .record = "\x2a\x05child",
         .trace_id = trace_id,
         .span_id = @splat(2),
@@ -869,7 +885,7 @@ test "trace detail streams every retained span for one trace" {
     var complete_len: usize = 0;
     var chunk: [113]u8 = undefined;
     while (true) {
-        const result = try renderDetail(&store, &test_registry.registry, &assets, &state, &chunk);
+        const result = try renderDetail(&store, &test_registry.registry, &test_registry.scopes, &assets, &state, &chunk);
         @memcpy(complete[complete_len..][0..result.length], chunk[0..result.length]);
         complete_len += result.length;
         if (result.done) break;
@@ -882,6 +898,8 @@ test "trace detail streams every retained span for one trace" {
     try std.testing.expect(std.mem.indexOf(u8, detail, "title=\"root\">root</div>") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "title=\"child\">child</div>") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "data-parent-span-id=\"0100000000000000\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail, "data-scope-open") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail, "Microsoft.AspNetCore.Hosting") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "select 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "http.response.status_code") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "Resource protobuf") == null);
@@ -902,7 +920,7 @@ test "resource display fields decode string attributes" {
     defer store.deinit();
     const handle = try store.insert(.{
         .resource_id = resource_id,
-        .scope = &.{},
+        .scope_id = 0,
         .record = "\x2a\x04root",
         .trace_id = @splat(1),
         .span_id = @splat(2),
@@ -929,7 +947,7 @@ test "normalized spans retain attributes and promote status fields" {
     var store = try Store.init(&metadata, std.heap.pageSize());
     defer store.deinit();
     const handle = try store.insert(.{
-        .scope = &.{},
+        .scope_id = 0,
         .record = span,
         .trace_id = @splat(1),
         .span_id = @splat(2),
@@ -958,7 +976,7 @@ test "resource envelopes are normalized once and referenced by byte id" {
     const resource_id = try test_registry.registry.resolve(resource);
     const handle = try store.insert(.{
         .resource_id = resource_id,
-        .scope = &.{},
+        .scope_id = 0,
         .record = "\x2a\x04root",
         .trace_id = @splat(1),
         .span_id = @splat(2),

@@ -7,6 +7,7 @@ const trace_storage = @import("traces.zig");
 const metric_storage = @import("metrics.zig");
 const otlp = @import("otlp.zig");
 const resource_storage = @import("resources.zig");
+const scope_storage = @import("scopes.zig");
 const storage_types = @import("storage_types.zig");
 const status_partial = @import("status.zig");
 const templates = @import("templates.zig");
@@ -31,6 +32,7 @@ const HtmlRenderState = union(enum) {
     traces: trace_storage.RenderState,
     trace_detail: trace_storage.DetailRenderState,
     resource_detail: resource_storage.RenderState,
+    scope_detail: scope_storage.RenderState,
     metrics: metric_storage.RenderState,
     status: status_partial.RenderState,
 };
@@ -97,6 +99,7 @@ pub const Server = struct {
     body_owners: []?usize,
     body_buffers: []u8,
     resources: resource_storage.Registry,
+    scopes: scope_storage.Registry,
     logs_store: log_storage.Store,
     traces_store: trace_storage.Store,
     metrics_store: metric_storage.Store,
@@ -133,6 +136,7 @@ pub const Server = struct {
         layout.ingestion.high_water = ingestion_fba.end_index;
 
         const resources = try resource_storage.Registry.init(layout.resources.slice(heap));
+        const scopes = try scope_storage.Registry.init(layout.scopes.slice(heap));
         var logs_store = try log_storage.Store.init(layout.logs.slice(heap), layout.logs_payload_capacity);
         errdefer logs_store.deinit();
         var traces_store = try trace_storage.Store.init(layout.traces.slice(heap), layout.traces_payload_capacity);
@@ -159,6 +163,7 @@ pub const Server = struct {
             .body_owners = body_owners,
             .body_buffers = body_buffers,
             .resources = resources,
+            .scopes = scopes,
             .logs_store = logs_store,
             .traces_store = traces_store,
             .metrics_store = metrics_store,
@@ -333,6 +338,13 @@ pub const Server = struct {
                 return;
             }
             if (send_body) self.prepareResourceDetail(index, resource_id, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+        } else if (parseScopeDetailTarget(head.target)) |scope_id| {
+            self.discardInput(index, head_len, 0);
+            if (!self.scopes.contains(scope_id)) {
+                self.preparePlain(index, "404 Not Found", "scope not retained\n", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+                return;
+            }
+            if (send_body) self.prepareScopeDetail(index, scope_id, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
         } else if (std.mem.eql(u8, head.target, "/")) {
             self.discardInput(index, head_len, 0);
             self.prepareRedirect(index, "/traces", head.keep_alive);
@@ -627,6 +639,17 @@ pub const Server = struct {
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
+    fn prepareScopeDetail(self: *Server, index: usize, scope_id: u8, keep_alive: bool) void {
+        const output = self.outputBuffer(index);
+        var writer: std.Io.Writer = .fixed(output);
+        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
+        const conn = &self.connections[index];
+        conn.html_render_state = .{ .scope_detail = scope_storage.beginDetail(scope_id) };
+        conn.html_finished = false;
+        conn.asset_generation = self.assets.generation;
+        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
+    }
+
     fn prepareHtmlChunk(self: *Server, index: usize) void {
         const conn = &self.connections[index];
         if (conn.html_finished) {
@@ -649,7 +672,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .traces => {
-                const result = trace_storage.renderPage(&self.traces_store, &self.resources, &self.assets, &conn.html_render_state.traces, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = trace_storage.renderPage(&self.traces_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.traces, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -657,7 +680,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .trace_detail => {
-                const result = trace_storage.renderDetail(&self.traces_store, &self.resources, &self.assets, &conn.html_render_state.trace_detail, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = trace_storage.renderDetail(&self.traces_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.trace_detail, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("trace detail template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -667,6 +690,14 @@ pub const Server = struct {
             .resource_detail => {
                 const result = resource_storage.renderDetail(&self.resources, &self.assets, &conn.html_render_state.resource_detail, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("resource detail template rendering failed: {t}\n", .{err});
+                    return self.closeConnection(index);
+                };
+                length = result.length;
+                done = result.done;
+            },
+            .scope_detail => {
+                const result = scope_storage.renderDetail(&self.scopes, &self.assets, &conn.html_render_state.scope_detail, output[payload_offset .. output.len - 2]) catch |err| {
+                    std.debug.print("scope detail template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
                 length = result.length;
@@ -878,6 +909,10 @@ fn writeStatusJson(self: *Server, writer: *std.Io.Writer, uptime_ms: i64) !void 
         .{ resource_storage.attribute_capacity, self.resources.used, resource_storage.descriptor_capacity, self.resources.count(), self.resources.evictions, self.resources.rejected },
     );
     try writer.print(
+        "\"scopes\":{{\"data_capacity_bytes\":{d},\"data_used_bytes\":{d},\"descriptors\":{{\"capacity\":{d},\"retained\":{d}}},\"evictions\":{d},\"rejected\":{d}}},",
+        .{ scope_storage.data_capacity, self.scopes.used, scope_storage.descriptor_capacity, self.scopes.count(), self.scopes.evictions, self.scopes.rejected },
+    );
+    try writer.print(
         "\"operational\":{{\"capacity\":{d},\"ingestion\":{{\"capacity\":{d},\"used\":{d},\"slots\":{d}}},\"serving\":{{\"capacity\":{d},\"used\":{d},\"high_water\":{d}}},\"runtime\":{{\"capacity\":{d},\"used\":{d}}}}}}},",
         .{ self.layout.operationalCapacity(), self.layout.ingestion.capacity, self.layout.ingestion.used, self.layout.ingestion_slots, self.layout.serving.capacity, self.layout.serving.used, self.layout.serving.high_water, self.layout.runtime.capacity, self.layout.runtime.used },
     );
@@ -893,13 +928,18 @@ const StoreSink = struct {
     resource: []const u8 = &.{},
     resource_id: u8 = 0,
     resource_initialized: bool = false,
+    scope: []const u8 = &.{},
+    scope_schema_url: []const u8 = &.{},
+    scope_id: u8 = 0,
+    scope_initialized: bool = false,
 
     pub fn onItem(self: *StoreSink, item: otlp.Item) !void {
         const resource_id = try self.resolveResource(item.resource);
+        const scope_id = try self.resolveScope(item.scope, item.scope_schema_url);
         const accepted = switch (item.signal) {
             .logs => self.server.logs_store.insert(.{
-                .resource = item.resource,
-                .scope = item.scope,
+                .resource_id = resource_id,
+                .scope_id = scope_id,
                 .record = item.record,
                 .timestamp = item.timestamp,
                 .observed_timestamp = item.end_timestamp,
@@ -909,7 +949,7 @@ const StoreSink = struct {
             }),
             .traces => self.server.traces_store.insert(.{
                 .resource_id = resource_id,
-                .scope = item.scope,
+                .scope_id = scope_id,
                 .record = item.record,
                 .trace_id = item.key,
                 .span_id = item.secondary,
@@ -920,7 +960,7 @@ const StoreSink = struct {
             }),
             .metrics => self.server.metrics_store.insert(.{
                 .resource_id = resource_id,
-                .scope = item.scope,
+                .scope_id = scope_id,
                 .name = item.metric_name,
                 .description = item.metric_description,
                 .unit = item.metric_unit,
@@ -955,6 +995,16 @@ const StoreSink = struct {
             self.resource_initialized = true;
         }
         return self.resource_id;
+    }
+
+    fn resolveScope(self: *StoreSink, scope: []const u8, schema_url: []const u8) !u8 {
+        if (!self.scope_initialized or self.scope.ptr != scope.ptr or self.scope.len != scope.len or self.scope_schema_url.ptr != schema_url.ptr or self.scope_schema_url.len != schema_url.len) {
+            self.scope = scope;
+            self.scope_schema_url = schema_url;
+            self.scope_id = try self.server.scopes.resolve(scope, schema_url);
+            self.scope_initialized = true;
+        }
+        return self.scope_id;
     }
 };
 
@@ -992,6 +1042,15 @@ fn parseTraceDetailTarget(target: []const u8) ?[16]u8 {
 
 fn parseResourceDetailTarget(target: []const u8) ?u8 {
     const prefix = "/partials/resources/";
+    if (!std.mem.startsWith(u8, target, prefix)) return null;
+    const raw = target[prefix.len..];
+    if (raw.len == 0 or raw.len > 3) return null;
+    const value = std.fmt.parseInt(u8, raw, 10) catch return null;
+    return if (value == 0) null else value;
+}
+
+fn parseScopeDetailTarget(target: []const u8) ?u8 {
+    const prefix = "/partials/scopes/";
     if (!std.mem.startsWith(u8, target, prefix)) return null;
     const raw = target[prefix.len..];
     if (raw.len == 0 or raw.len > 3) return null;
@@ -1052,6 +1111,13 @@ test "resource detail target requires a nonzero byte id" {
     try std.testing.expect(parseResourceDetailTarget("/partials/resources/1/more") == null);
 }
 
+test "scope detail target requires a nonzero byte id" {
+    try std.testing.expectEqual(@as(?u8, 1), parseScopeDetailTarget("/partials/scopes/1"));
+    try std.testing.expectEqual(@as(?u8, 255), parseScopeDetailTarget("/partials/scopes/255"));
+    try std.testing.expect(parseScopeDetailTarget("/partials/scopes/0") == null);
+    try std.testing.expect(parseScopeDetailTarget("/partials/scopes/256") == null);
+}
+
 test "bounded connection storage survives churn without growing" {
     var region: [32 * 1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&region);
@@ -1080,6 +1146,7 @@ test "status reports each store's independent capacity limits" {
     var metrics_store = try metric_storage.Store.init(layout.metrics.slice(heap), layout.metrics_payload_capacity);
     defer metrics_store.deinit();
     const resources = try resource_storage.Registry.init(layout.resources.slice(heap));
+    const scopes = try scope_storage.Registry.init(layout.scopes.slice(heap));
 
     var server: Server = undefined;
     server.config = config;
@@ -1090,6 +1157,7 @@ test "status reports each store's independent capacity limits" {
     server.traces_store = traces_store;
     server.metrics_store = metrics_store;
     server.resources = resources;
+    server.scopes = scopes;
     server.counters = .{};
 
     var buffer: [output_capacity - 256]u8 = undefined;
@@ -1103,4 +1171,5 @@ test "status reports each store's independent capacity limits" {
     try std.testing.expect(std.mem.indexOf(u8, json, "\"points\":{\"capacity\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"index_capacity\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"attribute_capacity_bytes\":2097152") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"data_capacity_bytes\":1048576") != null);
 }

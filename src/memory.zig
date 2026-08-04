@@ -1,5 +1,6 @@
 const std = @import("std");
 const resources = @import("resources.zig");
+const scopes = @import("scopes.zig");
 
 pub const response_bytes_per_client = 2048;
 pub const connection_state_reservation = 256;
@@ -58,6 +59,8 @@ pub const Layout = struct {
     metrics_payload_capacity: usize,
     /// Global resource descriptors plus exactly 2 MiB of resource attributes.
     resources: Pool,
+    /// Global scope descriptors plus exactly 1 MiB of normalized scope data.
+    scopes: Pool,
     ingestion: Pool,
     serving: Pool,
     runtime: Pool,
@@ -89,14 +92,17 @@ pub const Layout = struct {
 
         const heap_storage_capacity = try add(try add(logs_metadata_capacity, traces_metadata_capacity), metrics_metadata_capacity);
         const resource_capacity = resources.memoryCapacity();
-        const operational_capacity = try add(try add(try add(resource_capacity, ingestion_capacity), serving_capacity), runtime_capacity);
-        const total = try add(heap_storage_capacity, operational_capacity);
+        const scope_capacity = scopes.memoryCapacity();
+        const global_capacity = try add(resource_capacity, scope_capacity);
+        const operational_capacity = try add(try add(ingestion_capacity, serving_capacity), runtime_capacity);
+        const total = try add(heap_storage_capacity, try add(global_capacity, operational_capacity));
 
         const logs_offset: usize = 0;
         const traces_offset = try add(logs_offset, logs_metadata_capacity);
         const metrics_offset = try add(traces_offset, traces_metadata_capacity);
         const resources_offset = try add(metrics_offset, metrics_metadata_capacity);
-        const ingestion_offset = try add(resources_offset, resource_capacity);
+        const scopes_offset = try add(resources_offset, resource_capacity);
+        const ingestion_offset = try add(scopes_offset, scope_capacity);
         const serving_offset = try add(ingestion_offset, ingestion_capacity);
         const runtime_offset = try add(serving_offset, serving_capacity);
 
@@ -110,6 +116,7 @@ pub const Layout = struct {
             .metrics = .{ .offset = metrics_offset, .capacity = metrics_metadata_capacity },
             .metrics_payload_capacity = metrics_payload_capacity,
             .resources = .{ .offset = resources_offset, .capacity = resource_capacity },
+            .scopes = .{ .offset = scopes_offset, .capacity = scope_capacity },
             .ingestion = .{ .offset = ingestion_offset, .capacity = ingestion_capacity },
             .serving = .{ .offset = serving_offset, .capacity = serving_capacity },
             .runtime = .{ .offset = runtime_offset, .capacity = runtime_capacity },
@@ -122,7 +129,7 @@ pub const Layout = struct {
     }
 
     pub fn totalMemoryCapacity(self: Layout) usize {
-        return self.storage.capacity + self.resources.capacity + self.operationalCapacity();
+        return self.storage.capacity + self.resources.capacity + self.scopes.capacity + self.operationalCapacity();
     }
 };
 
@@ -154,8 +161,9 @@ test "layout adds derived operational memory to signal storage" {
     try std.testing.expectEqual(budget.traces, layout.traces.capacity + layout.traces_payload_capacity);
     try std.testing.expectEqual(budget.metrics, layout.metrics.capacity + layout.metrics_payload_capacity);
     try std.testing.expectEqual(resources.memoryCapacity(), layout.resources.capacity);
+    try std.testing.expectEqual(scopes.memoryCapacity(), layout.scopes.capacity);
     try std.testing.expect(layout.resources.capacity > resources.attribute_capacity);
-    try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024) + layout.resources.capacity + layout.operationalCapacity(), layout.totalMemoryCapacity());
+    try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024) + layout.resources.capacity + layout.scopes.capacity + layout.operationalCapacity(), layout.totalMemoryCapacity());
     try std.testing.expect(layout.total < layout.totalMemoryCapacity());
     try std.testing.expectEqual(@as(usize, 4), layout.ingestion_slots);
     try std.testing.expect(layout.operationalCapacity() > 16 * 1024 * 1024);

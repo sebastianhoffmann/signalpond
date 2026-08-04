@@ -6,38 +6,15 @@ pub const Tag = enum(u8) {
     name = 1,
     description = 2,
     unit = 3,
-    scope_name = 4,
-    scope_version = 5,
-    scope_attribute = 6,
-    point_attribute = 7,
+    point_attribute = 4,
 };
 
 pub const Attribute = attributes.Attribute;
 
-pub fn encode(scope: []const u8, name: []const u8, description: []const u8, unit: []const u8, point: []const u8, kind: u8, sink: anytype) !void {
+pub fn encode(name: []const u8, description: []const u8, unit: []const u8, point: []const u8, kind: u8, sink: anytype) !void {
     try writeField(sink, .name, name);
     try writeField(sink, .description, description);
     try writeField(sink, .unit, unit);
-
-    var scope_name: []const u8 = &.{};
-    var scope_version: []const u8 = &.{};
-    var scope_reader = protobuf.Reader.init(scope);
-    while (try scope_reader.next()) |field| switch (field.number) {
-        1 => if (field.wire() == .bytes) {
-            scope_name = field.value.bytes;
-        },
-        2 => if (field.wire() == .bytes) {
-            scope_version = field.value.bytes;
-        },
-        else => {},
-    };
-    try writeField(sink, .scope_name, scope_name);
-    try writeField(sink, .scope_version, scope_version);
-    scope_reader = protobuf.Reader.init(scope);
-    while (try scope_reader.next()) |field| {
-        if (field.number == 3 and field.wire() == .bytes)
-            try writeAttribute(sink, .scope_attribute, field.value.bytes);
-    }
 
     const attribute_field: u29 = switch (kind) {
         1, 2, 5 => 7,
@@ -96,20 +73,18 @@ pub fn decodeAttribute(payload: []const u8) !Attribute {
 
 /// The key deliberately excludes description and point values. Attribute bags
 /// are combined independently of protobuf field order after canonical encoding.
-pub fn seriesKey(resource_id: u8, kind: u8, temporality: u8, monotonic: bool, metadata: []const u8) ![16]u8 {
+pub fn seriesKey(resource_id: u8, scope_id: u8, kind: u8, temporality: u8, monotonic: bool, metadata: []const u8) ![16]u8 {
     var first = std.hash.Wyhash.init(0x67e2_9d4b_81f0_3a15);
     var second = std.hash.Wyhash.init(0xb4c7_16a9_2e53_d801);
-    first.update(&.{ resource_id, kind, temporality, @intFromBool(monotonic) });
-    second.update(&.{ resource_id, kind, temporality, @intFromBool(monotonic) });
-    var scope_sum: [2]u64 = @splat(0);
+    first.update(&.{ resource_id, scope_id, kind, temporality, @intFromBool(monotonic) });
+    second.update(&.{ resource_id, scope_id, kind, temporality, @intFromBool(monotonic) });
     var point_sum: [2]u64 = @splat(0);
     var iterator: Iterator = .{ .bytes = metadata };
     while (try iterator.next()) |field| switch (field.tag) {
         .description => {},
-        .scope_attribute, .point_attribute => {
-            const target = if (field.tag == .scope_attribute) &scope_sum else &point_sum;
-            target[0] +%= std.hash.Wyhash.hash(0x91a2_c3d4_e5f6_0718, field.payload);
-            target[1] +%= std.hash.Wyhash.hash(0x2b7c_4d9e_60f1_a385, field.payload);
+        .point_attribute => {
+            point_sum[0] +%= std.hash.Wyhash.hash(0x91a2_c3d4_e5f6_0718, field.payload);
+            point_sum[1] +%= std.hash.Wyhash.hash(0x2b7c_4d9e_60f1_a385, field.payload);
         },
         else => {
             const tag = @intFromEnum(field.tag);
@@ -122,7 +97,7 @@ pub fn seriesKey(resource_id: u8, kind: u8, temporality: u8, monotonic: bool, me
             second.update(field.payload);
         },
     };
-    for (scope_sum ++ point_sum) |value| {
+    for (point_sum) |value| {
         const little = std.mem.nativeToLittle(u64, value);
         first.update(std.mem.asBytes(&little));
         second.update(std.mem.asBytes(&little));
@@ -195,13 +170,13 @@ test "series identity ignores attribute order and description" {
             for (value) |byte| try self.write(&.{ "0123456789abcdef"[byte >> 4], "0123456789abcdef"[byte & 0xf] });
         }
     };
-    const a = "\x1a\x05\x0a\x01a\x12\x00\x1a\x05\x0a\x01b\x12\x00";
-    const b = "\x1a\x05\x0a\x01b\x12\x00\x1a\x05\x0a\x01a\x12\x00";
+    const a = "\x3a\x05\x0a\x01a\x12\x00\x3a\x05\x0a\x01b\x12\x00";
+    const b = "\x3a\x05\x0a\x01b\x12\x00\x3a\x05\x0a\x01a\x12\x00";
     var one_buffer: [256]u8 = undefined;
     var two_buffer: [256]u8 = undefined;
     var one: Writer = .{ .bytes = &one_buffer };
     var two: Writer = .{ .bytes = &two_buffer };
-    try encode(a, "metric", "first", "s", &.{}, 1, &one);
-    try encode(b, "metric", "second", "s", &.{}, 1, &two);
-    try std.testing.expectEqualSlices(u8, &try seriesKey(3, 1, 0, false, one_buffer[0..one.length]), &try seriesKey(3, 1, 0, false, two_buffer[0..two.length]));
+    try encode("metric", "first", "s", a, 1, &one);
+    try encode("metric", "second", "s", b, 1, &two);
+    try std.testing.expectEqualSlices(u8, &try seriesKey(3, 4, 1, 0, false, one_buffer[0..one.length]), &try seriesKey(3, 4, 1, 0, false, two_buffer[0..two.length]));
 }

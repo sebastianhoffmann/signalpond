@@ -6,8 +6,8 @@ const templates = @import("templates.zig");
 const types = @import("storage_types.zig");
 
 pub const Input = struct {
-    resource: []const u8,
-    scope: []const u8,
+    resource_id: u8,
+    scope_id: u8,
     record: []const u8,
     timestamp: u64,
     observed_timestamp: u64,
@@ -26,6 +26,8 @@ pub const Descriptor = struct {
     trace_id: [16]u8 = @splat(0),
     span_id: [8]u8 = @splat(0),
     severity: i32 = 0,
+    resource_id: u8 = 0,
+    scope_id: u8 = 0,
 };
 
 pub const View = struct {
@@ -62,7 +64,7 @@ pub const Store = struct {
     }
 
     pub fn insert(self: *Store, input: Input) !types.Handle {
-        const parts: types.Parts = .{ .resource = input.resource, .scope = input.scope, .item = input.record };
+        const parts: types.Parts = .{ .item = input.record };
         const payload_length = try types.encodedLength(parts);
         if (payload_length > self.payloads.capacity()) {
             self.rejected +|= 1;
@@ -88,6 +90,8 @@ pub const Store = struct {
             .trace_id = input.trace_id,
             .span_id = input.span_id,
             .severity = input.severity,
+            .resource_id = input.resource_id,
+            .scope_id = input.scope_id,
         };
         self.next_sequence +%= 1;
         if (self.next_sequence == 0) self.next_sequence = 1;
@@ -274,8 +278,8 @@ fn renderLogItem(store: *const Store, parts: []const templates.LogItemPart, stat
             .severity => copyDecimal(view.descriptor.severity, state, output, length),
             .trace_id => html.copyHex(&view.descriptor.trace_id, &state.source_index, output, length),
             .span_id => html.copyHex(&view.descriptor.span_id, &state.source_index, output, length),
-            .resource_hex => html.copyHex(decoded.resource, &state.source_index, output, length),
-            .scope_hex => html.copyHex(decoded.scope, &state.source_index, output, length),
+            .resource_hex => copyDecimal(view.descriptor.resource_id, state, output, length),
+            .scope_hex => copyDecimal(view.descriptor.scope_id, state, output, length),
             .log_hex => html.copyHex(decoded.item, &state.source_index, output, length),
         };
         if (!complete) return false;
@@ -321,8 +325,8 @@ test "log descriptors retain log-specific fields across mirrored wrap" {
     const payload: [1000]u8 = @splat('x');
     var handle: types.Handle = undefined;
     for (0..5) |_| handle = try store.insert(.{
-        .resource = &.{},
-        .scope = &.{},
+        .resource_id = 0,
+        .scope_id = 0,
         .record = &payload,
         .timestamp = 10,
         .observed_timestamp = 11,
@@ -362,8 +366,8 @@ test "log page streams and escapes its body" {
     defer store.deinit();
     const record = [_]u8{ 0x1a, 0x03, '<', '&', '>' };
     _ = try store.insert(.{
-        .resource = &.{},
-        .scope = &.{},
+        .resource_id = 0,
+        .scope_id = 0,
         .record = &record,
         .timestamp = 0,
         .observed_timestamp = 0,

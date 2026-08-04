@@ -15,6 +15,7 @@ pub fn build(b: *std.Build) void {
     options.addOption([]const u8, "trace_detail_html", @embedFile("web/trace_detail.html"));
     options.addOption([]const u8, "trace_detail_span_html", @embedFile("web/trace_detail_span.html"));
     options.addOption([]const u8, "resource_detail_html", @embedFile("web/resource_detail.html"));
+    options.addOption([]const u8, "scope_detail_html", @embedFile("web/scope_detail.html"));
     options.addOption([]const u8, "logs_html", @embedFile("web/logs.html"));
     options.addOption([]const u8, "log_list_item_html", @embedFile("web/log_list_item.html"));
     options.addOption([]const u8, "metrics_html", @embedFile("web/metrics.html"));

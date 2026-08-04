@@ -5,6 +5,7 @@ const logs = @import("logs.zig");
 const memory = @import("memory.zig");
 const metrics = @import("metrics.zig");
 const server_mod = @import("server.zig");
+const scopes = @import("scopes.zig");
 const templates = @import("templates.zig");
 const traces = @import("traces.zig");
 
@@ -37,8 +38,8 @@ pub fn main(init: std.process.Init) !void {
     var stderr_file: std.Io.File.Writer = .init(.stderr(), init.io, &stderr_buffer);
     const stderr = &stderr_file.interface;
     try stderr.print(
-        "Monit 0.1.0-dev\nfixed heap: {d} bytes at 0x{x}\nstorage:    {d} bytes (logs {d}, traces {d}, metrics {d})\nresources:  {d} bytes (2 MiB attributes)\noperational:{d} bytes\notlp/http: {d}.{d}.{d}.{d}:{d}\nui/http:   {d}.{d}.{d}.{d}:{d}\nconnection slots: {d}; ingestion slots: {d}\n",
-        .{ heap.len, @intFromPtr(heap.ptr), layout.storage.capacity, config.logs_memory_bytes, config.traces_memory_bytes, config.metrics_memory_bytes, layout.resources.capacity, layout.operationalCapacity(), config.otlp_http.host[0], config.otlp_http.host[1], config.otlp_http.host[2], config.otlp_http.host[3], config.otlp_http.port, config.http.host[0], config.http.host[1], config.http.host[2], config.http.host[3], config.http.port, config.max_clients, layout.ingestion_slots },
+        "Monit 0.1.0-dev\nfixed heap: {d} bytes at 0x{x}\nstorage:    {d} bytes (logs {d}, traces {d}, metrics {d})\nresources:  {d} bytes (2 MiB attributes)\nscopes:     {d} bytes (1 MiB data)\noperational:{d} bytes\notlp/http: {d}.{d}.{d}.{d}:{d}\nui/http:   {d}.{d}.{d}.{d}:{d}\nconnection slots: {d}; ingestion slots: {d}\n",
+        .{ heap.len, @intFromPtr(heap.ptr), layout.storage.capacity, config.logs_memory_bytes, config.traces_memory_bytes, config.metrics_memory_bytes, layout.resources.capacity, layout.scopes.capacity, layout.operationalCapacity(), config.otlp_http.host[0], config.otlp_http.host[1], config.otlp_http.host[2], config.otlp_http.host[3], config.otlp_http.port, config.http.host[0], config.http.host[1], config.http.host[2], config.http.host[3], config.http.port, config.max_clients, layout.ingestion_slots },
     );
     try stderr.flush();
 
@@ -75,4 +76,5 @@ test {
     _ = logs;
     _ = traces;
     _ = metrics;
+    _ = scopes;
 }

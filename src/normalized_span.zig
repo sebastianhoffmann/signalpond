@@ -13,6 +13,7 @@ pub const Tag = enum(u8) {
     span_attribute = 8,
     event = 9,
     link = 10,
+    scope_schema_url = 11,
 };
 
 pub const ValueType = attributes.ValueType;
@@ -23,8 +24,7 @@ pub const Extracted = struct {
     http_status: u16 = 0,
 };
 
-pub fn encode(scope: []const u8, span: []const u8, sink: anytype) !Extracted {
-    try encodeScope(scope, sink);
+pub fn encodeSpan(span: []const u8, sink: anytype) !Extracted {
     var extracted: Extracted = .{};
     var reader = protobuf.Reader.init(span);
     while (try reader.next()) |field| switch (field.number) {
@@ -50,7 +50,7 @@ pub fn encodeResource(input: []const u8, sink: anytype) !void {
     }
 }
 
-fn encodeScope(input: []const u8, sink: anytype) !void {
+pub fn encodeScope(input: []const u8, schema_url: []const u8, sink: anytype) !void {
     var reader = protobuf.Reader.init(input);
     while (try reader.next()) |field| switch (field.number) {
         1 => if (field.wire() == .bytes) try writeField(sink, .scope_name, field.value.bytes),
@@ -58,6 +58,7 @@ fn encodeScope(input: []const u8, sink: anytype) !void {
         3 => if (field.wire() == .bytes) try encodeAttribute(field.value.bytes, .scope_attribute, sink, null),
         else => {},
     };
+    if (schema_url.len != 0) try writeField(sink, .scope_schema_url, schema_url);
 }
 
 fn encodeStatus(input: []const u8, sink: anytype, extracted: *Extracted) !void {
@@ -136,7 +137,7 @@ pub const Iterator = struct {
         if (self.offset == self.bytes.len) return null;
         if (self.bytes.len - self.offset < 5) return error.InvalidNormalizedSpan;
         const raw_tag = self.bytes[self.offset];
-        if (raw_tag < @intFromEnum(Tag.name) or raw_tag > @intFromEnum(Tag.link)) return error.InvalidNormalizedSpan;
+        if (raw_tag < @intFromEnum(Tag.name) or raw_tag > @intFromEnum(Tag.scope_schema_url)) return error.InvalidNormalizedSpan;
         const tag: Tag = @enumFromInt(raw_tag);
         const length = readU32(self.bytes[self.offset + 1 ..][0..4]);
         if (length > self.bytes.len - self.offset - 5) return error.InvalidNormalizedSpan;
