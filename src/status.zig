@@ -30,6 +30,18 @@ pub const Values = struct {
     metric_oldest_sequence: u64,
     metric_newest_sequence: u64,
     metric_evictions: u64,
+    resource_data_used: usize,
+    resource_data_capacity: usize,
+    retained_resources: usize,
+    resource_descriptor_capacity: usize,
+    resource_evictions: u64,
+    resource_rejections: u64,
+    scope_data_used: usize,
+    scope_data_capacity: usize,
+    retained_scopes: usize,
+    scope_descriptor_capacity: usize,
+    scope_evictions: u64,
+    scope_rejections: u64,
     ingestion_used: usize,
     ingestion_capacity: usize,
     ingestion_slots: usize,
@@ -73,6 +85,10 @@ pub fn render(assets: *templates.Assets, values: Values, state: *RenderState, ou
             .metric_point_fill,
             .metric_series_fill,
             .metric_payload_fill,
+            .resource_descriptor_fill,
+            .resource_data_fill,
+            .scope_descriptor_fill,
+            .scope_data_fill,
             .ingestion_fill,
             .serving_fill,
             .runtime_fill,
@@ -100,6 +116,10 @@ fn fillValues(part: templates.StatusPart, v: Values) struct { used: u64, capacit
         .metric_point_fill => .{ .used = v.retained_metric_points, .capacity = v.metric_point_capacity },
         .metric_series_fill => .{ .used = v.retained_metric_series, .capacity = v.metric_series_capacity },
         .metric_payload_fill => .{ .used = v.metric_payload_used, .capacity = v.metric_payload_capacity },
+        .resource_descriptor_fill => .{ .used = v.retained_resources, .capacity = v.resource_descriptor_capacity },
+        .resource_data_fill => .{ .used = v.resource_data_used, .capacity = v.resource_data_capacity },
+        .scope_descriptor_fill => .{ .used = v.retained_scopes, .capacity = v.scope_descriptor_capacity },
+        .scope_data_fill => .{ .used = v.scope_data_used, .capacity = v.scope_data_capacity },
         .ingestion_fill => .{ .used = v.ingestion_used, .capacity = v.ingestion_capacity },
         .serving_fill => .{ .used = v.serving_used, .capacity = v.serving_capacity },
         .runtime_fill => .{ .used = v.runtime_used, .capacity = v.runtime_capacity },
@@ -148,6 +168,10 @@ fn isByteValue(part: templates.StatusPart) bool {
         .trace_payload_capacity,
         .metric_payload_used,
         .metric_payload_capacity,
+        .resource_data_used,
+        .resource_data_capacity,
+        .scope_data_used,
+        .scope_data_capacity,
         .ingestion_used,
         .ingestion_capacity,
         .serving_used,
@@ -177,6 +201,10 @@ fn numericValue(part: templates.StatusPart, v: Values) u64 {
         .metric_point_fill,
         .metric_series_fill,
         .metric_payload_fill,
+        .resource_descriptor_fill,
+        .resource_data_fill,
+        .scope_descriptor_fill,
+        .scope_data_fill,
         .ingestion_fill,
         .serving_fill,
         .runtime_fill,
@@ -206,6 +234,18 @@ fn numericValue(part: templates.StatusPart, v: Values) u64 {
         .metric_oldest_sequence => v.metric_oldest_sequence,
         .metric_newest_sequence => v.metric_newest_sequence,
         .metric_evictions => v.metric_evictions,
+        .resource_data_used => v.resource_data_used,
+        .resource_data_capacity => v.resource_data_capacity,
+        .retained_resources => v.retained_resources,
+        .resource_descriptor_capacity => v.resource_descriptor_capacity,
+        .resource_evictions => v.resource_evictions,
+        .resource_rejections => v.resource_rejections,
+        .scope_data_used => v.scope_data_used,
+        .scope_data_capacity => v.scope_data_capacity,
+        .retained_scopes => v.retained_scopes,
+        .scope_descriptor_capacity => v.scope_descriptor_capacity,
+        .scope_evictions => v.scope_evictions,
+        .scope_rejections => v.scope_rejections,
         .ingestion_used => v.ingestion_used,
         .ingestion_capacity => v.ingestion_capacity,
         .ingestion_slots => v.ingestion_slots,
@@ -246,6 +286,16 @@ test "status partial renders typed values across small chunks" {
     values.retained_spans = 7;
     values.trace_evictions = 3;
     values.trace_descriptor_capacity = 10;
+    values.resource_data_used = 1536;
+    values.resource_data_capacity = 2 * 1024 * 1024;
+    values.retained_resources = 3;
+    values.resource_descriptor_capacity = 255;
+    values.resource_evictions = 2;
+    values.scope_data_used = 1024;
+    values.scope_data_capacity = 1024 * 1024;
+    values.retained_scopes = 4;
+    values.scope_descriptor_capacity = 255;
+    values.scope_rejections = 1;
     values.uptime_ms = 90_061_000;
 
     var state: RenderState = .{};
@@ -264,5 +314,10 @@ test "status partial renders typed values across small chunks" {
     try std.testing.expect(std.mem.indexOf(u8, rendered, "1d 1h 1m 1s") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "1.5 KB") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "70%") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, ">Resources</h3>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, ">Scopes</h3>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "2 evictions") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "1 rejected") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Operational memory") == null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "##") == null);
 }

@@ -29,12 +29,15 @@ const AfterWrite = enum { close, keep_alive, read_body, html_next, css_next };
 const HtmlRenderState = union(enum) {
     none,
     logs: log_storage.RenderState,
+    log_updates: log_storage.UpdateRenderState,
     log_detail: log_storage.DetailRenderState,
     traces: trace_storage.RenderState,
+    trace_updates: trace_storage.UpdateRenderState,
     trace_detail: trace_storage.DetailRenderState,
     resource_detail: resource_storage.RenderState,
     scope_detail: scope_storage.RenderState,
     metrics: metric_storage.RenderState,
+    metric_updates: metric_storage.UpdateRenderState,
     metric_detail: metric_storage.DetailRenderState,
     status: status_partial.RenderState,
 };
@@ -326,6 +329,15 @@ pub const Server = struct {
         } else if (std.mem.eql(u8, head.target, "/partials/status")) {
             self.discardInput(index, head_len, 0);
             if (send_body) self.prepareStatusPartial(index, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+        } else if (parseAfterTarget(head.target, "/partials/logs")) |after_sequence| {
+            self.discardInput(index, head_len, 0);
+            if (send_body) self.prepareUpdates(index, .logs, after_sequence, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+        } else if (parseAfterTarget(head.target, "/partials/traces")) |after_sequence| {
+            self.discardInput(index, head_len, 0);
+            if (send_body) self.prepareUpdates(index, .traces, after_sequence, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+        } else if (parseAfterTarget(head.target, "/partials/metrics")) |after_sequence| {
+            self.discardInput(index, head_len, 0);
+            if (send_body) self.prepareUpdates(index, .metrics, after_sequence, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
         } else if (parseLogDetailTarget(head.target)) |sequence| {
             self.discardInput(index, head_len, 0);
             const state = log_storage.beginDetail(&self.logs_store, sequence) orelse {
@@ -633,6 +645,26 @@ pub const Server = struct {
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
+    fn prepareUpdates(self: *Server, index: usize, signal: storage_types.Signal, after_sequence: u64, keep_alive: bool) void {
+        const output = self.outputBuffer(index);
+        var writer: std.Io.Writer = .fixed(output);
+        const sequences: struct { oldest: u64, newest: u64 } = switch (signal) {
+            .logs => .{ .oldest = self.logs_store.oldestSequence(), .newest = self.logs_store.newestSequence() },
+            .traces => .{ .oldest = self.traces_store.oldestSequence(), .newest = self.traces_store.newestSequence() },
+            .metrics => .{ .oldest = self.metrics_store.oldestSequence(), .newest = self.metrics_store.newestSequence() },
+        };
+        writeChunkedSequenceResponseHead(&writer, keep_alive, sequences.oldest, sequences.newest) catch return self.closeConnection(index);
+        const conn = &self.connections[index];
+        conn.html_render_state = switch (signal) {
+            .logs => .{ .log_updates = log_storage.beginUpdates(&self.logs_store, after_sequence) },
+            .traces => .{ .trace_updates = trace_storage.beginUpdates(&self.traces_store, after_sequence) },
+            .metrics => .{ .metric_updates = metric_storage.beginUpdates(after_sequence) },
+        };
+        conn.html_finished = false;
+        conn.asset_generation = self.assets.generation;
+        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
+    }
+
     fn prepareTraceDetail(self: *Server, index: usize, state: trace_storage.DetailRenderState, keep_alive: bool) void {
         const output = self.outputBuffer(index);
         var writer: std.Io.Writer = .fixed(output);
@@ -709,6 +741,14 @@ pub const Server = struct {
                 length = result.length;
                 done = result.done;
             },
+            .log_updates => {
+                const result = log_storage.renderUpdates(&self.logs_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.log_updates, output[payload_offset .. output.len - 2]) catch |err| {
+                    std.debug.print("log update rendering failed: {t}\n", .{err});
+                    return self.closeConnection(index);
+                };
+                length = result.length;
+                done = result.done;
+            },
             .log_detail => {
                 const result = log_storage.renderDetail(&self.logs_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.log_detail, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("log detail template rendering failed: {t}\n", .{err});
@@ -720,6 +760,14 @@ pub const Server = struct {
             .traces => {
                 const result = trace_storage.renderPage(&self.traces_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.traces, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("template rendering failed: {t}\n", .{err});
+                    return self.closeConnection(index);
+                };
+                length = result.length;
+                done = result.done;
+            },
+            .trace_updates => {
+                const result = trace_storage.renderUpdates(&self.traces_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.trace_updates, output[payload_offset .. output.len - 2]) catch |err| {
+                    std.debug.print("trace update rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
                 length = result.length;
@@ -752,6 +800,14 @@ pub const Server = struct {
             .metrics => {
                 const result = metric_storage.renderPage(&self.metrics_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.metrics, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("template rendering failed: {t}\n", .{err});
+                    return self.closeConnection(index);
+                };
+                length = result.length;
+                done = result.done;
+            },
+            .metric_updates => {
+                const result = metric_storage.renderUpdates(&self.metrics_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.metric_updates, output[payload_offset .. output.len - 2]) catch |err| {
+                    std.debug.print("metric update rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
                 length = result.length;
@@ -918,6 +974,18 @@ pub const Server = struct {
             .metric_oldest_sequence = self.metrics_store.oldestSequence(),
             .metric_newest_sequence = self.metrics_store.newestSequence(),
             .metric_evictions = self.metrics_store.evictions,
+            .resource_data_used = self.resources.used,
+            .resource_data_capacity = resource_storage.attribute_capacity,
+            .retained_resources = self.resources.count(),
+            .resource_descriptor_capacity = resource_storage.descriptor_capacity,
+            .resource_evictions = self.resources.evictions,
+            .resource_rejections = self.resources.rejected,
+            .scope_data_used = self.scopes.used,
+            .scope_data_capacity = scope_storage.data_capacity,
+            .retained_scopes = self.scopes.count(),
+            .scope_descriptor_capacity = scope_storage.descriptor_capacity,
+            .scope_evictions = self.scopes.evictions,
+            .scope_rejections = self.scopes.rejected,
             .ingestion_used = self.layout.ingestion.used,
             .ingestion_capacity = self.layout.ingestion.capacity,
             .ingestion_slots = self.layout.ingestion_slots,
@@ -1070,6 +1138,13 @@ fn writeChunkedResponseHead(writer: *std.Io.Writer, status: []const u8, content_
     try writer.print("HTTP/1.1 {s}\r\nContent-Type: {s}\r\nTransfer-Encoding: chunked\r\nConnection: {s}\r\nCache-Control: no-store\r\n\r\n", .{ status, content_type, if (keep_alive) "keep-alive" else "close" });
 }
 
+fn writeChunkedSequenceResponseHead(writer: *std.Io.Writer, keep_alive: bool, oldest_sequence: u64, newest_sequence: u64) !void {
+    try writer.print(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: {s}\r\nCache-Control: no-store\r\nX-Monit-Oldest-Sequence: {d}\r\nX-Monit-Newest-Sequence: {d}\r\n\r\n",
+        .{ if (keep_alive) "keep-alive" else "close", oldest_sequence, newest_sequence },
+    );
+}
+
 fn rpcCode(status: []const u8) u32 {
     if (std.mem.startsWith(u8, status, "413") or
         std.mem.startsWith(u8, status, "429") or
@@ -1092,6 +1167,16 @@ fn parseTraceDetailTarget(target: []const u8) ?[16]u8 {
         byte.* = high << 4 | low;
     }
     return trace_id;
+}
+
+fn parseAfterTarget(target: []const u8, path: []const u8) ?u64 {
+    if (!std.mem.startsWith(u8, target, path) or target.len <= path.len) return null;
+    const query = target[path.len..];
+    const prefix = "?after=";
+    if (!std.mem.startsWith(u8, query, prefix)) return null;
+    const raw = query[prefix.len..];
+    if (raw.len == 0 or raw.len > 20) return null;
+    return std.fmt.parseInt(u64, raw, 10) catch null;
 }
 
 fn parseLogDetailTarget(target: []const u8) ?u64 {
@@ -1192,6 +1277,15 @@ test "log detail target requires a nonzero sequence" {
     try std.testing.expect(parseLogDetailTarget("/partials/logs/0") == null);
     try std.testing.expect(parseLogDetailTarget("/partials/logs/not-a-sequence") == null);
     try std.testing.expect(parseLogDetailTarget("/partials/logs/1/more") == null);
+}
+
+test "live update targets require one decimal after cursor" {
+    try std.testing.expectEqual(@as(?u64, 0), parseAfterTarget("/partials/logs?after=0", "/partials/logs"));
+    try std.testing.expectEqual(@as(?u64, 42), parseAfterTarget("/partials/traces?after=42", "/partials/traces"));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), parseAfterTarget("/partials/metrics?after=18446744073709551615", "/partials/metrics"));
+    try std.testing.expect(parseAfterTarget("/partials/logs", "/partials/logs") == null);
+    try std.testing.expect(parseAfterTarget("/partials/logs?after=nope", "/partials/logs") == null);
+    try std.testing.expect(parseAfterTarget("/partials/logs?after=1&more=2", "/partials/logs") == null);
 }
 
 test "scope detail target requires a nonzero byte id" {

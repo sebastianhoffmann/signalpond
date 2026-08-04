@@ -391,6 +391,47 @@ pub fn renderPage(store: *const Store, registry: *const resources.Registry, scop
     return .{ .length = length, .done = state.page_phase == .done };
 }
 
+pub const UpdateRenderState = struct {
+    page: RenderState,
+    after_sequence: u64,
+    done: bool = false,
+};
+
+pub fn beginUpdates(store: *const Store, after_sequence: u64) UpdateRenderState {
+    return .{
+        .page = .{ .next = store.newestRootHandle(), .page_phase = .records },
+        .after_sequence = after_sequence,
+    };
+}
+
+pub fn renderUpdates(store: *const Store, registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *UpdateRenderState, output: []u8) !struct { length: usize, done: bool } {
+    var length: usize = 0;
+    while (length < output.len and !state.done) {
+        if (state.page.current == null) {
+            const handle = state.page.next orelse {
+                state.done = true;
+                break;
+            };
+            const view = store.get(handle) orelse {
+                state.done = true;
+                break;
+            };
+            if (view.descriptor.sequence <= state.after_sequence) {
+                state.done = true;
+                break;
+            }
+            state.page.current = handle;
+            state.page.next = view.descriptor.previous_root;
+            state.page.item_part = 0;
+            state.page.source_index = 0;
+        }
+        try assets.ensureTraceItem();
+        if (!try renderTraceItem(store, registry, scope_registry, assets.trace_item.parts, &state.page, output, &length)) break;
+        if (state.page.page_phase == .gap) state.done = true;
+    }
+    return .{ .length = length, .done = state.done };
+}
+
 fn renderLayout(parts: []const templates.LayoutPart, state: *RenderState, output: []u8, length: *usize) bool {
     while (state.layout_part < parts.len) {
         switch (parts[state.layout_part]) {
@@ -839,6 +880,24 @@ test "trace page renders preprocessed layout and item templates" {
     try std.testing.expect(std.mem.indexOf(u8, page, "data-timestamp-part=\"date\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "##") == null);
     try std.testing.expect(std.mem.endsWith(u8, page, "</html>\n"));
+
+    var updates = beginUpdates(&store, 0);
+    var update_complete: [4096]u8 = undefined;
+    var update_length: usize = 0;
+    while (true) {
+        const result = try renderUpdates(&store, &test_registry.registry, &test_registry.scopes, &assets, &updates, &chunk);
+        @memcpy(update_complete[update_length..][0..result.length], chunk[0..result.length]);
+        update_length += result.length;
+        if (result.done) break;
+    }
+    const update_rendered = update_complete[0..update_length];
+    try std.testing.expect(std.mem.indexOf(u8, update_rendered, "GET /x") != null);
+    try std.testing.expect(std.mem.indexOf(u8, update_rendered, "child") == null);
+    try std.testing.expect(std.mem.indexOf(u8, update_rendered, "<title>") == null);
+    var no_updates = beginUpdates(&store, 1);
+    const empty = try renderUpdates(&store, &test_registry.registry, &test_registry.scopes, &assets, &no_updates, &chunk);
+    try std.testing.expect(empty.done);
+    try std.testing.expectEqual(@as(usize, 0), empty.length);
 }
 
 test "trace detail streams every retained span for one trace" {

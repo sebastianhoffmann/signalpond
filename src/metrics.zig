@@ -407,6 +407,44 @@ pub fn renderPage(store: *const Store, resource_registry: *const resources.Regis
     return .{ .length = length, .done = state.page_phase == .done };
 }
 
+pub const UpdateRenderState = struct {
+    page: RenderState = .{ .page_phase = .records },
+    after_sequence: u64,
+    done: bool = false,
+};
+
+pub fn beginUpdates(after_sequence: u64) UpdateRenderState {
+    return .{ .after_sequence = after_sequence };
+}
+
+pub fn renderUpdates(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *UpdateRenderState, output: []u8) !struct { length: usize, done: bool } {
+    var length: usize = 0;
+    while (length < output.len and !state.done) {
+        if (state.page.current == null) {
+            while (state.page.series_slot < store.series.len) {
+                const slot = state.page.series_slot;
+                state.page.series_slot += 1;
+                const descriptor = &store.series[slot];
+                if (!descriptor.occupied or descriptor.point_count == 0 or descriptor.last_sequence <= state.after_sequence) continue;
+                const handle: types.Handle = .{ .slot = @intCast(slot), .generation = descriptor.generation };
+                if (store.seriesView(handle) == null) continue;
+                state.page.current = handle;
+                break;
+            }
+            if (state.page.current == null) {
+                state.done = true;
+                break;
+            }
+            state.page.item_part = 0;
+            state.page.source_index = 0;
+        }
+        try assets.ensureMetricItem();
+        if (!try renderMetricItem(store, resource_registry, scope_registry, assets.metric_item.parts, &state.page, output, &length)) break;
+        if (state.page.page_phase == .gap) state.done = true;
+    }
+    return .{ .length = length, .done = state.done };
+}
+
 fn renderLayout(parts: []const templates.LayoutPart, state: *RenderState, output: []u8, length: *usize) bool {
     while (state.layout_part < parts.len) {
         switch (parts[state.layout_part]) {
@@ -456,6 +494,7 @@ fn renderMetricItem(store: *const Store, resource_registry: *const resources.Reg
     while (state.item_part < parts.len) {
         const complete = switch (parts[state.item_part]) {
             .blob => |blob| html.copyBytes(blob, &state.source_index, output, length),
+            .series_slot => copyDecimal(series_view.handle.slot, state, output, length),
             .sequence => copyDecimal(view.descriptor.sequence, state, output, length),
             .name => html.copyEscaped(normalized.findField(metadata, .name), &state.source_index, output, length),
             .description => html.copyEscaped(normalized.findField(metadata, .description), &state.source_index, output, length),
@@ -1035,6 +1074,24 @@ test "metric page renders preprocessed layout and point template" {
     try std.testing.expect(std.mem.indexOf(u8, rendered, ">2 s</td>") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "##") == null);
     try std.testing.expect(std.mem.endsWith(u8, rendered, "</html>\n"));
+
+    var updates = beginUpdates(0);
+    var update_complete: [4096]u8 = undefined;
+    var update_length: usize = 0;
+    while (true) {
+        const result = try renderUpdates(&store, &registries.resources, &registries.scopes, &assets, &updates, &chunk);
+        @memcpy(update_complete[update_length..][0..result.length], chunk[0..result.length]);
+        update_length += result.length;
+        if (result.done) break;
+    }
+    const update_rendered = update_complete[0..update_length];
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, update_rendered, "data-metric-open"));
+    try std.testing.expect(std.mem.indexOf(u8, update_rendered, "data-sequence=\"2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, update_rendered, "<title>") == null);
+    var no_updates = beginUpdates(store.newestSequence());
+    const empty = try renderUpdates(&store, &registries.resources, &registries.scopes, &assets, &no_updates, &chunk);
+    try std.testing.expect(empty.done);
+    try std.testing.expectEqual(@as(usize, 0), empty.length);
 }
 
 test "metric detail streams one series and its retained points" {

@@ -55,16 +55,27 @@
       </section>
 
       <section>
-        <h3 class="font-semibold">Operational memory</h3>
+        <h3 class="font-semibold">Resources</h3>
         <table class="mt-3 w-full text-sm tabular-nums">
-          <thead class="border-b border-slate-700 text-left text-xs uppercase tracking-wide text-slate-500"><tr><th class="py-2">Pool</th><th class="py-2 text-right">Used</th><th class="py-2 text-right">Capacity</th><th class="py-2 text-right">Fill</th></tr></thead>
+          <thead class="border-b border-slate-700 text-left text-xs uppercase tracking-wide text-slate-500"><tr><th class="py-2">Storage</th><th class="py-2 text-right">Used</th><th class="py-2 text-right">Capacity</th><th class="py-2 text-right">Fill</th></tr></thead>
           <tbody class="divide-y divide-slate-800">
-            <tr><th class="py-2 text-left font-normal">Ingestion</th><td class="py-2 text-right">##INGESTION_USED##</td><td class="py-2 text-right">##INGESTION_CAPACITY##</td><td class="py-2 text-right font-medium">##INGESTION_FILL##</td></tr>
-            <tr><th class="py-2 text-left font-normal">Serving</th><td class="py-2 text-right">##SERVING_USED##</td><td class="py-2 text-right">##SERVING_CAPACITY##</td><td class="py-2 text-right font-medium">##SERVING_FILL##</td></tr>
-            <tr><th class="py-2 text-left font-normal">Runtime</th><td class="py-2 text-right">##RUNTIME_USED##</td><td class="py-2 text-right">##RUNTIME_CAPACITY##</td><td class="py-2 text-right font-medium">##RUNTIME_FILL##</td></tr>
+            <tr><th class="py-2 text-left font-normal">Entries</th><td class="py-2 text-right">##RETAINED_RESOURCES##</td><td class="py-2 text-right">##RESOURCE_DESCRIPTOR_CAPACITY##</td><td class="py-2 text-right font-medium">##RESOURCE_DESCRIPTOR_FILL##</td></tr>
+            <tr><th class="py-2 text-left font-normal">Attribute data</th><td class="py-2 text-right">##RESOURCE_DATA_USED##</td><td class="py-2 text-right">##RESOURCE_DATA_CAPACITY##</td><td class="py-2 text-right font-medium">##RESOURCE_DATA_FILL##</td></tr>
           </tbody>
         </table>
-        <p class="mt-2 text-xs text-slate-500">##INGESTION_SLOTS## ingestion slots · serving high-water ##SERVING_HIGH_WATER##</p>
+        <p class="mt-2 text-xs text-slate-500">##RESOURCE_EVICTIONS## evictions · ##RESOURCE_REJECTIONS## rejected</p>
+      </section>
+
+      <section>
+        <h3 class="font-semibold">Scopes</h3>
+        <table class="mt-3 w-full text-sm tabular-nums">
+          <thead class="border-b border-slate-700 text-left text-xs uppercase tracking-wide text-slate-500"><tr><th class="py-2">Storage</th><th class="py-2 text-right">Used</th><th class="py-2 text-right">Capacity</th><th class="py-2 text-right">Fill</th></tr></thead>
+          <tbody class="divide-y divide-slate-800">
+            <tr><th class="py-2 text-left font-normal">Entries</th><td class="py-2 text-right">##RETAINED_SCOPES##</td><td class="py-2 text-right">##SCOPE_DESCRIPTOR_CAPACITY##</td><td class="py-2 text-right font-medium">##SCOPE_DESCRIPTOR_FILL##</td></tr>
+            <tr><th class="py-2 text-left font-normal">Data</th><td class="py-2 text-right">##SCOPE_DATA_USED##</td><td class="py-2 text-right">##SCOPE_DATA_CAPACITY##</td><td class="py-2 text-right font-medium">##SCOPE_DATA_FILL##</td></tr>
+          </tbody>
+        </table>
+        <p class="mt-2 text-xs text-slate-500">##SCOPE_EVICTIONS## evictions · ##SCOPE_REJECTIONS## rejected</p>
       </section>
 
       <section>

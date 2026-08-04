@@ -190,6 +190,123 @@ function decorateTelemetry(root = document) {
   }
 }
 
+const liveUpdateIntervalMs = 1_000;
+let liveUpdateInFlight = false;
+
+function parseSequence(value) {
+  try {
+    return BigInt(value || "0");
+  } catch {
+    return 0n;
+  }
+}
+
+function newestRenderedSequence(list) {
+  let newest = 0n;
+  for (const item of list.querySelectorAll("[data-sequence]")) {
+    const sequence = parseSequence(item.dataset.sequence);
+    if (sequence > newest) newest = sequence;
+  }
+  return newest;
+}
+
+function pruneEvictedItems(list, oldest) {
+  if (oldest === 0n) return;
+  for (const item of list.querySelectorAll("[data-sequence]")) {
+    if (parseSequence(item.dataset.sequence) < oldest) item.remove();
+  }
+}
+
+function tableRows(html) {
+  const body = document.createElement("tbody");
+  body.innerHTML = html;
+  return [...body.children];
+}
+
+function fragmentElements(html) {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  return [...template.content.children];
+}
+
+function highlightLiveItem(item, kind) {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const className = kind === "updated" ? "live-updated" : "live-added";
+  item.classList.add(className);
+  item.addEventListener("animationend", () => item.classList.remove(className), { once: true });
+}
+
+function applyLiveUpdate(signal, list, html, oldest) {
+  if (html.trim() !== "") {
+    if (signal === "logs") {
+      const items = fragmentElements(html);
+      list.prepend(...items);
+      for (const item of items) highlightLiveItem(item, "added");
+    } else if (signal === "traces") {
+      const rows = tableRows(html);
+      list.prepend(...rows);
+      for (const row of rows) highlightLiveItem(row, "added");
+    } else {
+      for (const row of tableRows(html)) {
+        const slot = row.dataset.seriesSlot;
+        const existing = slot === undefined ? null : list.querySelector(`[data-series-slot="${slot}"]`);
+        if (existing) {
+          const kind = existing.dataset.seriesKey === row.dataset.seriesKey ? "updated" : "added";
+          existing.replaceWith(row);
+          highlightLiveItem(row, kind);
+        } else {
+          list.append(row);
+          highlightLiveItem(row, "added");
+        }
+      }
+    }
+  }
+  pruneEvictedItems(list, oldest);
+  formatTimestamps(list);
+  decorateTelemetry(list);
+}
+
+function liveUpdateTarget() {
+  const candidates = [
+    ["logs", document.querySelector("#log-list")],
+    ["traces", document.querySelector("#trace-list")],
+    ["metrics", document.querySelector("#metric-list")],
+  ];
+  for (const [signal, list] of candidates) if (list) return { signal, list, cursor: newestRenderedSequence(list) };
+  return null;
+}
+
+async function pollLiveUpdates(target) {
+  if (liveUpdateInFlight || document.hidden) return;
+  liveUpdateInFlight = true;
+  try {
+    const response = await fetch(`/partials/${target.signal}?after=${target.cursor}`, {
+      headers: { Accept: "text/html" },
+      cache: "no-store",
+    });
+    if (!response.ok) return;
+    const html = await response.text();
+    const oldest = parseSequence(response.headers.get("X-Monit-Oldest-Sequence"));
+    const newest = parseSequence(response.headers.get("X-Monit-Newest-Sequence"));
+    applyLiveUpdate(target.signal, target.list, html, oldest);
+    if (newest > target.cursor) target.cursor = newest;
+  } catch {
+    // A later poll catches up from the same sequence cursor.
+  } finally {
+    liveUpdateInFlight = false;
+  }
+}
+
+function startLiveUpdates() {
+  const target = liveUpdateTarget();
+  if (!target) return;
+  pollLiveUpdates(target);
+  window.setInterval(() => pollLiveUpdates(target), liveUpdateIntervalMs);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) pollLiveUpdates(target);
+  });
+}
+
 function renderMetricChart(dialog) {
   const section = dialog.querySelector("[data-metric-chart-section]");
   const container = dialog.querySelector("[data-metric-chart]");
@@ -392,3 +509,4 @@ document.addEventListener("keydown", (event) => {
 
 formatTimestamps();
 decorateTelemetry();
+startLiveUpdates();

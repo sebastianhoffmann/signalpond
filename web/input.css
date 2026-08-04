@@ -1,3 +1,40 @@
 @import "tailwindcss";
 
 @source "./*.html";
+
+@keyframes monit-live-added {
+  from {
+    background-color: rgb(8 47 73);
+    box-shadow: inset 3px 0 0 rgb(56 189 248 / 0.8);
+  }
+  to {
+    background-color: rgb(2 6 23);
+    box-shadow: inset 3px 0 0 rgb(56 189 248 / 0);
+  }
+}
+
+@keyframes monit-live-updated {
+  from {
+    background-color: rgb(69 26 3);
+    box-shadow: inset 3px 0 0 rgb(251 191 36 / 0.75);
+  }
+  to {
+    background-color: rgb(2 6 23);
+    box-shadow: inset 3px 0 0 rgb(251 191 36 / 0);
+  }
+}
+
+.live-added {
+  animation: monit-live-added 1.6s ease-out;
+}
+
+.live-updated {
+  animation: monit-live-updated 1.2s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-added,
+  .live-updated {
+    animation: none;
+  }
+}
