@@ -570,7 +570,7 @@ pub const Server = struct {
             .metrics => .{ .metrics = metric_storage.beginPage(&self.metrics_store) },
         };
         conn.html_finished = false;
-        conn.asset_generation = if (signal == .traces) self.assets.generation else null;
+        conn.asset_generation = self.assets.generation;
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
@@ -599,7 +599,10 @@ pub const Server = struct {
         switch (conn.html_render_state) {
             .none => return self.closeConnection(index),
             .logs => {
-                const result = log_storage.renderPage(&self.logs_store, &conn.html_render_state.logs, output[payload_offset .. output.len - 2]) catch return self.closeConnection(index);
+                const result = log_storage.renderPage(&self.logs_store, &self.assets, &conn.html_render_state.logs, output[payload_offset .. output.len - 2]) catch |err| {
+                    std.debug.print("template rendering failed: {t}\n", .{err});
+                    return self.closeConnection(index);
+                };
                 length = result.length;
                 done = result.done;
             },
@@ -612,7 +615,10 @@ pub const Server = struct {
                 done = result.done;
             },
             .metrics => {
-                const result = metric_storage.renderPage(&self.metrics_store, &conn.html_render_state.metrics, output[payload_offset .. output.len - 2]) catch return self.closeConnection(index);
+                const result = metric_storage.renderPage(&self.metrics_store, &self.assets, &conn.html_render_state.metrics, output[payload_offset .. output.len - 2]) catch |err| {
+                    std.debug.print("template rendering failed: {t}\n", .{err});
+                    return self.closeConnection(index);
+                };
                 length = result.length;
                 done = result.done;
             },

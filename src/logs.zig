@@ -2,6 +2,7 @@ const std = @import("std");
 const html = @import("html.zig");
 const payload_ring = @import("payload_ring.zig");
 const protobuf = @import("protobuf.zig");
+const templates = @import("templates.zig");
 const types = @import("storage_types.zig");
 
 pub const Input = struct {
@@ -165,15 +166,15 @@ pub const Store = struct {
     }
 };
 
-const PagePhase = enum { layout_start, records, gap_before_record, gap_in_record, layout_end, done };
-const RecordPhase = enum { primary, component_heading, component, record_end };
+const PagePhase = enum { layout_before_main, logs_before_loop, records, gap, logs_after_loop, layout_after_main, done };
 
 pub const RenderState = struct {
     next: ?types.Handle,
     current: ?types.Handle = null,
-    page_phase: PagePhase = .layout_start,
-    record_phase: RecordPhase = .primary,
-    component: u8 = 0,
+    page_phase: PagePhase = .layout_before_main,
+    layout_part: usize = 0,
+    logs_part: usize = 0,
+    item_part: usize = 0,
     source_index: usize = 0,
 };
 
@@ -181,174 +182,126 @@ pub fn beginPage(store: *const Store) RenderState {
     return .{ .next = store.newestHandle() };
 }
 
-pub fn renderPage(store: *const Store, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
+pub fn renderPage(store: *const Store, assets: *templates.Assets, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
     var length: usize = 0;
-    if (state.page_phase == .layout_start) {
-        const title = "Monit logs";
-        const heading = "Logs";
-        const description = "Unstyled B2 storage output. Protobuf components are shown losslessly as hexadecimal.";
-        var writer: std.Io.Writer = .fixed(output);
-        html.writeLayoutStart(&writer, title, heading, description) catch return error.OutputTooSmall;
-        length = writer.end;
-        state.page_phase = .records;
-    }
-
-    while (state.page_phase == .records and length < output.len) {
-        if (state.current == null) {
-            const handle = state.next orelse {
-                state.page_phase = .layout_end;
-                break;
-            };
-            const view = (try store.pageView(handle)) orelse {
-                state.page_phase = .gap_before_record;
-                break;
-            };
-            const record_start = length;
-            var writer: std.Io.Writer = .fixed(output[record_start..]);
-            writeRecordStart(&writer, view) catch {
-                if (record_start == 0) return error.OutputTooSmall;
-                break;
-            };
-            length = record_start + writer.end;
-            state.current = handle;
-            state.next = view.previous;
-            state.source_index = 0;
-            state.record_phase = .primary;
-        }
-        if (!try renderCurrentRecord(store, state, output, &length)) break;
-    }
-
-    if (state.page_phase == .gap_before_record or state.page_phase == .gap_in_record) {
-        const message = if (state.page_phase == .gap_before_record) html.eviction_gap_before_record else html.eviction_gap;
-        if (try emitStatic(message, output, &length)) state.page_phase = .layout_end;
-    }
-    if (state.page_phase == .layout_end) {
-        if (try emitStatic(html.layout_end, output, &length)) state.page_phase = .done;
-    }
+    while (length < output.len and state.page_phase != .done) switch (state.page_phase) {
+        .layout_before_main, .layout_after_main => {
+            try assets.ensureLayout();
+            if (!renderLayout(assets.layout.parts, state, output, &length)) break;
+        },
+        .logs_before_loop, .logs_after_loop => {
+            try assets.ensureLogs();
+            if (!renderLogsTemplate(assets.logs.parts, state, output, &length)) break;
+        },
+        .records => {
+            if (state.current == null) {
+                const handle = state.next orelse {
+                    state.page_phase = .logs_after_loop;
+                    continue;
+                };
+                const view = store.get(handle) orelse {
+                    state.page_phase = .gap;
+                    continue;
+                };
+                state.current = handle;
+                state.next = view.descriptor.previous;
+                state.item_part = 0;
+                state.source_index = 0;
+            }
+            try assets.ensureLogItem();
+            if (!try renderLogItem(store, assets.log_item.parts, state, output, &length)) break;
+        },
+        .gap => {
+            if (!html.copyBytes(html.eviction_gap_before_record, &state.source_index, output, &length)) break;
+            state.current = null;
+            state.next = null;
+            state.page_phase = .logs_after_loop;
+        },
+        .done => unreachable,
+    };
     return .{ .length = length, .done = state.page_phase == .done };
 }
 
-fn renderCurrentRecord(store: *const Store, state: *RenderState, output: []u8, length: *usize) !bool {
-    while (length.* < output.len) switch (state.record_phase) {
-        .primary => {
-            const view = (try currentPageView(store, state)) orelse {
-                state.page_phase = .gap_in_record;
+fn renderLayout(parts: []const templates.LayoutPart, state: *RenderState, output: []u8, length: *usize) bool {
+    while (state.layout_part < parts.len) {
+        switch (parts[state.layout_part]) {
+            .blob => |blob| if (!html.copyBytes(blob, &state.source_index, output, length)) return false,
+            .title => if (!html.copyEscaped("Monit logs", &state.source_index, output, length)) return false,
+            .main => {
+                state.layout_part += 1;
+                state.source_index = 0;
+                state.page_phase = .logs_before_loop;
                 return true;
-            };
-            if (!copyEscaped(primaryText(view), state, output, length)) return false;
-            state.component = 0;
-            state.record_phase = .component_heading;
-        },
-        .component_heading => {
-            const view = (try currentPageView(store, state)) orelse {
-                state.page_phase = .gap_in_record;
+            },
+        }
+        state.layout_part += 1;
+    }
+    state.page_phase = .done;
+    return true;
+}
+
+fn renderLogsTemplate(parts: []const templates.LogsPart, state: *RenderState, output: []u8, length: *usize) bool {
+    while (state.logs_part < parts.len) {
+        switch (parts[state.logs_part]) {
+            .blob => |blob| if (!html.copyBytes(blob, &state.source_index, output, length)) return false,
+            .log_loop => {
+                state.logs_part += 1;
+                state.source_index = 0;
+                state.page_phase = .records;
                 return true;
-            };
-            if (state.component == 3 and view.parts.auxiliary.len == 0) {
-                state.record_phase = .record_end;
-                continue;
-            }
-            if (state.component >= 4) {
-                state.record_phase = .record_end;
-                continue;
-            }
-            const heading = switch (state.component) {
-                0 => html.resource_heading,
-                1 => html.scope_heading,
-                2 => html.item_heading,
-                3 => "</pre><h3>auxiliary protobuf</h3><pre>",
-                else => unreachable,
-            };
-            if (!try emitStatic(heading, output, length)) return false;
-            state.source_index = 0;
-            state.record_phase = .component;
-        },
-        .component => {
-            const view = (try currentPageView(store, state)) orelse {
-                state.page_phase = .gap_in_record;
-                return true;
-            };
-            const source = componentBytes(view, state.component);
-            if (!copyHex(source, state, output, length)) return false;
-            state.component += 1;
-            state.record_phase = .component_heading;
-        },
-        .record_end => {
-            if (!try emitStatic(html.record_end, output, length)) return false;
-            state.current = null;
-            return true;
-        },
+            },
+        }
+        state.logs_part += 1;
+    }
+    state.page_phase = .layout_after_main;
+    return true;
+}
+
+fn renderLogItem(store: *const Store, parts: []const templates.LogItemPart, state: *RenderState, output: []u8, length: *usize) !bool {
+    const view = store.get(state.current orelse return false) orelse {
+        state.source_index = 0;
+        state.page_phase = .gap;
+        return true;
     };
-    return false;
+    const decoded = try types.decodeParts(view.blob);
+    while (state.item_part < parts.len) {
+        const complete = switch (parts[state.item_part]) {
+            .blob => |blob| html.copyBytes(blob, &state.source_index, output, length),
+            .sequence => copyDecimal(view.descriptor.sequence, state, output, length),
+            .body => html.copyEscaped(logBody(decoded.item), &state.source_index, output, length),
+            .timestamp => copyDecimal(view.descriptor.timestamp, state, output, length),
+            .observed_timestamp => copyDecimal(view.descriptor.observed_timestamp, state, output, length),
+            .severity => copyDecimal(view.descriptor.severity, state, output, length),
+            .trace_id => html.copyHex(&view.descriptor.trace_id, &state.source_index, output, length),
+            .span_id => html.copyHex(&view.descriptor.span_id, &state.source_index, output, length),
+            .resource_hex => html.copyHex(decoded.resource, &state.source_index, output, length),
+            .scope_hex => html.copyHex(decoded.scope, &state.source_index, output, length),
+            .log_hex => html.copyHex(decoded.item, &state.source_index, output, length),
+        };
+        if (!complete) return false;
+        state.item_part += 1;
+    }
+    state.current = null;
+    state.item_part = 0;
+    return true;
 }
 
-fn currentPageView(store: *const Store, state: *const RenderState) !?types.PageView {
-    return store.pageView(state.current orelse return null);
+fn copyDecimal(value: anytype, state: *RenderState, output: []u8, length: *usize) bool {
+    var buffer: [32]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    writer.print("{d}", .{value}) catch unreachable;
+    return html.copyBytes(writer.buffered(), &state.source_index, output, length);
 }
 
-fn primaryText(view: types.PageView) []const u8 {
-    var reader = protobuf.Reader.init(view.parts.item);
+fn logBody(item: []const u8) []const u8 {
+    var reader = protobuf.Reader.init(item);
     while (reader.next() catch null) |field| {
         if (field.number == 5 and field.wire() == .bytes) {
             const body = findStringField(field.value.bytes, 1);
             if (body.len != 0) return body;
         }
     }
-    return findStringField(view.parts.item, 3);
-}
-
-fn componentBytes(view: types.PageView, component: u8) []const u8 {
-    return switch (component) {
-        0 => view.parts.resource,
-        1 => view.parts.scope,
-        2 => view.parts.item,
-        3 => view.parts.auxiliary,
-        else => unreachable,
-    };
-}
-
-fn writeRecordStart(writer: *std.Io.Writer, view: types.PageView) !void {
-    try writer.print("<article data-sequence=\"{d}\"><h2>log {d}</h2><dl><dt>timestamp_unix_nano</dt><dd>{d}</dd><dt>end_or_observed_unix_nano</dt><dd>{d}</dd><dt>kind</dt><dd>{d}</dd><dt>severity</dt><dd>{d}</dd><dt>key</dt><dd><code>", .{ view.sequence, view.sequence, view.metadata.timestamp, view.metadata.end_timestamp, view.metadata.kind, view.metadata.severity });
-    for (view.metadata.key) |byte| try writer.print("{x:0>2}", .{byte});
-    try writer.writeAll("</code></dd><dt>secondary</dt><dd><code>");
-    for (view.metadata.secondary) |byte| try writer.print("{x:0>2}", .{byte});
-    try writer.writeAll("</code></dd></dl><h3>primary text</h3><pre>");
-}
-
-fn emitStatic(source: []const u8, output: []u8, length: *usize) !bool {
-    if (source.len > output.len - length.*) {
-        if (length.* == 0) return error.OutputTooSmall;
-        return false;
-    }
-    @memcpy(output[length.*..][0..source.len], source);
-    length.* += source.len;
-    return true;
-}
-
-fn copyEscaped(source: []const u8, state: *RenderState, output: []u8, length: *usize) bool {
-    while (state.source_index < source.len) {
-        const escaped = html.escapedByte(source[state.source_index]);
-        const bytes = if (escaped.len == 0) source[state.source_index..][0..1] else escaped;
-        if (bytes.len > output.len - length.*) return false;
-        @memcpy(output[length.*..][0..bytes.len], bytes);
-        length.* += bytes.len;
-        state.source_index += 1;
-    }
-    state.source_index = 0;
-    return true;
-}
-
-fn copyHex(source: []const u8, state: *RenderState, output: []u8, length: *usize) bool {
-    while (state.source_index < source.len) {
-        if (output.len - length.* < 2) return false;
-        const byte = source[state.source_index];
-        output[length.*] = html.hexDigit(byte >> 4);
-        output[length.* + 1] = html.hexDigit(byte);
-        length.* += 2;
-        state.source_index += 1;
-    }
-    state.source_index = 0;
-    return true;
+    return findStringField(item, 3);
 }
 
 fn findStringField(input: []const u8, number: u29) []const u8 {
@@ -392,10 +345,12 @@ test "log descriptors retain log-specific fields across mirrored wrap" {
     }
     try std.testing.expectEqual(store.count, retained);
 
+    var assets = try templates.Assets.init(std.testing.allocator, std.testing.io);
+    defer assets.deinit();
     var page = beginPage(&store);
     var chunk: [512]u8 = undefined;
     while (true) {
-        const result = try renderPage(&store, &page, &chunk);
+        const result = try renderPage(&store, &assets, &page, &chunk);
         try std.testing.expect(std.mem.indexOf(u8, chunk[0..result.length], "data-eviction-gap") == null);
         if (result.done) break;
     }
@@ -416,16 +371,21 @@ test "log page streams and escapes its body" {
         .span_id = @splat(0),
         .severity = 0,
     });
+    var assets = try templates.Assets.init(std.testing.allocator, std.testing.io);
+    defer assets.deinit();
     var cursor = beginPage(&store);
-    var complete: [4096]u8 = undefined;
+    var complete: [16 * 1024]u8 = undefined;
     var complete_len: usize = 0;
-    var chunk: [512]u8 = undefined;
+    var chunk: [127]u8 = undefined;
     while (true) {
-        const result = try renderPage(&store, &cursor, &chunk);
+        const result = try renderPage(&store, &assets, &cursor, &chunk);
         @memcpy(complete[complete_len..][0..result.length], chunk[0..result.length]);
         complete_len += result.length;
         if (result.done) break;
     }
-    try std.testing.expect(std.mem.indexOf(u8, complete[0..complete_len], "&lt;&amp;&gt;") != null);
-    try std.testing.expect(std.mem.endsWith(u8, complete[0..complete_len], "</html>"));
+    const rendered = complete[0..complete_len];
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<title>Monit logs</title>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "&lt;&amp;&gt;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "##") == null);
+    try std.testing.expect(std.mem.endsWith(u8, rendered, "</html>\n"));
 }

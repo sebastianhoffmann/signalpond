@@ -12,6 +12,10 @@ pub fn build(b: *std.Build) void {
     options.addOption([]const u8, "layout_html", @embedFile("web/layout.html"));
     options.addOption([]const u8, "traces_html", @embedFile("web/traces.html"));
     options.addOption([]const u8, "trace_list_item_html", @embedFile("web/trace_list_item.html"));
+    options.addOption([]const u8, "logs_html", @embedFile("web/logs.html"));
+    options.addOption([]const u8, "log_list_item_html", @embedFile("web/log_list_item.html"));
+    options.addOption([]const u8, "metrics_html", @embedFile("web/metrics.html"));
+    options.addOption([]const u8, "metric_list_item_html", @embedFile("web/metric_list_item.html"));
     options.addOption([]const u8, "status_html", @embedFile("web/status.html"));
     options.addOption([]const u8, "app_css", @embedFile("web/app.css"));
     options.addOption([]const u8, "app_js", @embedFile("web/app.js"));

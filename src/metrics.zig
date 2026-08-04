@@ -1,6 +1,7 @@
 const std = @import("std");
 const html = @import("html.zig");
 const payload_ring = @import("payload_ring.zig");
+const templates = @import("templates.zig");
 const types = @import("storage_types.zig");
 
 const max_series_metadata = 2048;
@@ -296,15 +297,15 @@ pub const Store = struct {
     }
 };
 
-const PagePhase = enum { layout_start, records, gap_before_record, gap_in_record, layout_end, done };
-const RecordPhase = enum { primary, component_heading, component, record_end };
+const PagePhase = enum { layout_before_main, metrics_before_loop, records, gap, metrics_after_loop, layout_after_main, done };
 
 pub const RenderState = struct {
     next: ?types.Handle,
     current: ?types.Handle = null,
-    page_phase: PagePhase = .layout_start,
-    record_phase: RecordPhase = .primary,
-    component: u8 = 0,
+    page_phase: PagePhase = .layout_before_main,
+    layout_part: usize = 0,
+    metrics_part: usize = 0,
+    item_part: usize = 0,
     source_index: usize = 0,
 };
 
@@ -312,162 +313,123 @@ pub fn beginPage(store: *const Store) RenderState {
     return .{ .next = store.newestHandle() };
 }
 
-pub fn renderPage(store: *const Store, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
+pub fn renderPage(store: *const Store, assets: *templates.Assets, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
     var length: usize = 0;
-    if (state.page_phase == .layout_start) {
-        const title = "Monit metrics";
-        const heading = "Metrics";
-        const description = "Unstyled B2 storage output. Points are retained per deduplicated metric series.";
-        var writer: std.Io.Writer = .fixed(output);
-        html.writeLayoutStart(&writer, title, heading, description) catch return error.OutputTooSmall;
-        length = writer.end;
-        state.page_phase = .records;
-    }
-
-    while (state.page_phase == .records and length < output.len) {
-        if (state.current == null) {
-            const handle = state.next orelse {
-                state.page_phase = .layout_end;
-                break;
-            };
-            const view = (try store.pageView(handle)) orelse {
-                state.page_phase = .gap_before_record;
-                break;
-            };
-            const record_start = length;
-            var writer: std.Io.Writer = .fixed(output[record_start..]);
-            writeRecordStart(&writer, view) catch {
-                if (record_start == 0) return error.OutputTooSmall;
-                break;
-            };
-            length = record_start + writer.end;
-            state.current = handle;
-            state.next = view.previous;
-            state.source_index = 0;
-            state.record_phase = .primary;
-        }
-        if (!try renderCurrentRecord(store, state, output, &length)) break;
-    }
-
-    if (state.page_phase == .gap_before_record or state.page_phase == .gap_in_record) {
-        const message = if (state.page_phase == .gap_before_record) html.eviction_gap_before_record else html.eviction_gap;
-        if (try emitStatic(message, output, &length)) state.page_phase = .layout_end;
-    }
-    if (state.page_phase == .layout_end) {
-        if (try emitStatic(html.layout_end, output, &length)) state.page_phase = .done;
-    }
+    while (length < output.len and state.page_phase != .done) switch (state.page_phase) {
+        .layout_before_main, .layout_after_main => {
+            try assets.ensureLayout();
+            if (!renderLayout(assets.layout.parts, state, output, &length)) break;
+        },
+        .metrics_before_loop, .metrics_after_loop => {
+            try assets.ensureMetrics();
+            if (!renderMetricsTemplate(assets.metrics.parts, state, output, &length)) break;
+        },
+        .records => {
+            if (state.current == null) {
+                const handle = state.next orelse {
+                    state.page_phase = .metrics_after_loop;
+                    continue;
+                };
+                const view = store.get(handle) orelse {
+                    state.page_phase = .gap;
+                    continue;
+                };
+                state.current = handle;
+                state.next = view.descriptor.previous;
+                state.item_part = 0;
+                state.source_index = 0;
+            }
+            try assets.ensureMetricItem();
+            if (!try renderMetricItem(store, assets.metric_item.parts, state, output, &length)) break;
+        },
+        .gap => {
+            if (!html.copyBytes(html.eviction_gap_before_record, &state.source_index, output, &length)) break;
+            state.current = null;
+            state.next = null;
+            state.page_phase = .metrics_after_loop;
+        },
+        .done => unreachable,
+    };
     return .{ .length = length, .done = state.page_phase == .done };
 }
 
-fn renderCurrentRecord(store: *const Store, state: *RenderState, output: []u8, length: *usize) !bool {
-    while (length.* < output.len) switch (state.record_phase) {
-        .primary => {
-            const view = (try currentPageView(store, state)) orelse {
-                state.page_phase = .gap_in_record;
+fn renderLayout(parts: []const templates.LayoutPart, state: *RenderState, output: []u8, length: *usize) bool {
+    while (state.layout_part < parts.len) {
+        switch (parts[state.layout_part]) {
+            .blob => |blob| if (!html.copyBytes(blob, &state.source_index, output, length)) return false,
+            .title => if (!html.copyEscaped("Monit metrics", &state.source_index, output, length)) return false,
+            .main => {
+                state.layout_part += 1;
+                state.source_index = 0;
+                state.page_phase = .metrics_before_loop;
                 return true;
-            };
-            if (!copyEscaped(view.primary, state, output, length)) return false;
-            state.component = 0;
-            state.record_phase = .component_heading;
-        },
-        .component_heading => {
-            const view = (try currentPageView(store, state)) orelse {
-                state.page_phase = .gap_in_record;
+            },
+        }
+        state.layout_part += 1;
+    }
+    state.page_phase = .done;
+    return true;
+}
+
+fn renderMetricsTemplate(parts: []const templates.MetricsPart, state: *RenderState, output: []u8, length: *usize) bool {
+    while (state.metrics_part < parts.len) {
+        switch (parts[state.metrics_part]) {
+            .blob => |blob| if (!html.copyBytes(blob, &state.source_index, output, length)) return false,
+            .metric_loop => {
+                state.metrics_part += 1;
+                state.source_index = 0;
+                state.page_phase = .records;
                 return true;
-            };
-            if (state.component == 3 and view.parts.auxiliary.len == 0) {
-                state.record_phase = .record_end;
-                continue;
-            }
-            if (state.component >= 4) {
-                state.record_phase = .record_end;
-                continue;
-            }
-            const heading = switch (state.component) {
-                0 => html.resource_heading,
-                1 => html.scope_heading,
-                2 => html.item_heading,
-                3 => "</pre><h3>metric series metadata</h3><pre>",
-                else => unreachable,
-            };
-            if (!try emitStatic(heading, output, length)) return false;
-            state.source_index = 0;
-            state.record_phase = .component;
-        },
-        .component => {
-            const view = (try currentPageView(store, state)) orelse {
-                state.page_phase = .gap_in_record;
-                return true;
-            };
-            if (!copyHex(componentBytes(view, state.component), state, output, length)) return false;
-            state.component += 1;
-            state.record_phase = .component_heading;
-        },
-        .record_end => {
-            if (!try emitStatic(html.record_end, output, length)) return false;
-            state.current = null;
-            return true;
-        },
+            },
+        }
+        state.metrics_part += 1;
+    }
+    state.page_phase = .layout_after_main;
+    return true;
+}
+
+fn renderMetricItem(store: *const Store, parts: []const templates.MetricItemPart, state: *RenderState, output: []u8, length: *usize) !bool {
+    const view = store.get(state.current orelse return false) orelse {
+        state.source_index = 0;
+        state.page_phase = .gap;
+        return true;
     };
-    return false;
-}
-
-fn currentPageView(store: *const Store, state: *const RenderState) !?types.PageView {
-    return store.pageView(state.current orelse return null);
-}
-
-fn componentBytes(view: types.PageView, component: u8) []const u8 {
-    return switch (component) {
-        0 => view.parts.resource,
-        1 => view.parts.scope,
-        2 => view.parts.item,
-        3 => view.parts.auxiliary,
-        else => unreachable,
+    const metadata = try decodeSeriesMetadata(view.parts.auxiliary);
+    const series = store.getSeries(view.descriptor.series) orelse {
+        state.source_index = 0;
+        state.page_phase = .gap;
+        return true;
     };
-}
-
-fn writeRecordStart(writer: *std.Io.Writer, view: types.PageView) !void {
-    try writer.print("<article data-sequence=\"{d}\"><h2>metric point {d}</h2><dl><dt>timestamp_unix_nano</dt><dd>{d}</dd><dt>end_or_observed_unix_nano</dt><dd>{d}</dd><dt>kind</dt><dd>{d}</dd><dt>severity</dt><dd>{d}</dd><dt>key</dt><dd><code>", .{ view.sequence, view.sequence, view.metadata.timestamp, view.metadata.end_timestamp, view.metadata.kind, view.metadata.severity });
-    for (view.metadata.key) |byte| try writer.print("{x:0>2}", .{byte});
-    try writer.writeAll("</code></dd><dt>secondary</dt><dd><code>");
-    for (view.metadata.secondary) |byte| try writer.print("{x:0>2}", .{byte});
-    try writer.writeAll("</code></dd></dl><h3>primary text</h3><pre>");
-}
-
-fn emitStatic(source: []const u8, output: []u8, length: *usize) !bool {
-    if (source.len > output.len - length.*) {
-        if (length.* == 0) return error.OutputTooSmall;
-        return false;
+    while (state.item_part < parts.len) {
+        const complete = switch (parts[state.item_part]) {
+            .blob => |blob| html.copyBytes(blob, &state.source_index, output, length),
+            .sequence => copyDecimal(view.descriptor.sequence, state, output, length),
+            .name => html.copyEscaped(metadata.name, &state.source_index, output, length),
+            .description => html.copyEscaped(metadata.description, &state.source_index, output, length),
+            .unit => html.copyEscaped(metadata.unit, &state.source_index, output, length),
+            .timestamp => copyDecimal(view.descriptor.timestamp, state, output, length),
+            .start_timestamp => copyDecimal(view.descriptor.start_timestamp, state, output, length),
+            .kind => copyDecimal(view.descriptor.kind, state, output, length),
+            .temporality => copyDecimal(series.temporality, state, output, length),
+            .monotonic => html.copyBytes(if (series.monotonic) "true" else "false", &state.source_index, output, length),
+            .series_key => html.copyHex(&view.descriptor.series_key, &state.source_index, output, length),
+            .resource_hex => html.copyHex(metadata.resource, &state.source_index, output, length),
+            .scope_hex => html.copyHex(metadata.scope, &state.source_index, output, length),
+            .point_hex => html.copyHex(view.parts.item, &state.source_index, output, length),
+        };
+        if (!complete) return false;
+        state.item_part += 1;
     }
-    @memcpy(output[length.*..][0..source.len], source);
-    length.* += source.len;
+    state.current = null;
+    state.item_part = 0;
     return true;
 }
 
-fn copyEscaped(source: []const u8, state: *RenderState, output: []u8, length: *usize) bool {
-    while (state.source_index < source.len) {
-        const escaped = html.escapedByte(source[state.source_index]);
-        const bytes = if (escaped.len == 0) source[state.source_index..][0..1] else escaped;
-        if (bytes.len > output.len - length.*) return false;
-        @memcpy(output[length.*..][0..bytes.len], bytes);
-        length.* += bytes.len;
-        state.source_index += 1;
-    }
-    state.source_index = 0;
-    return true;
-}
-
-fn copyHex(source: []const u8, state: *RenderState, output: []u8, length: *usize) bool {
-    while (state.source_index < source.len) {
-        if (output.len - length.* < 2) return false;
-        const byte = source[state.source_index];
-        output[length.*] = html.hexDigit(byte >> 4);
-        output[length.* + 1] = html.hexDigit(byte);
-        length.* += 2;
-        state.source_index += 1;
-    }
-    state.source_index = 0;
-    return true;
+fn copyDecimal(value: anytype, state: *RenderState, output: []u8, length: *usize) bool {
+    var buffer: [32]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    writer.print("{d}", .{value}) catch unreachable;
+    return html.copyBytes(writer.buffered(), &state.source_index, output, length);
 }
 
 const SeriesMetadata = struct {
@@ -546,6 +508,48 @@ test "metric store deduplicates series metadata across points" {
     try std.testing.expectEqualStrings("request.duration", store.get(first).?.primary);
     try std.testing.expectEqualStrings("first", store.get(first).?.parts.item);
     try std.testing.expectEqualStrings("second", store.get(second).?.parts.item);
+}
+
+test "metric page renders preprocessed layout and point template" {
+    var metadata: [64 * 1024]u8 = undefined;
+    var store = try Store.init(&metadata, std.heap.pageSize());
+    defer store.deinit();
+    var key: [16]u8 = @splat(0);
+    key[0] = 0xab;
+    _ = try store.insert(.{
+        .key = key,
+        .resource = "resource",
+        .scope = "scope",
+        .name = "request.<duration>",
+        .description = "duration & latency",
+        .unit = "s",
+        .point = "point",
+        .timestamp = 20,
+        .start_timestamp = 10,
+        .kind = 2,
+        .temporality = 1,
+        .monotonic = true,
+    });
+
+    var assets = try templates.Assets.init(std.testing.allocator, std.testing.io);
+    defer assets.deinit();
+    var state = beginPage(&store);
+    var complete: [16 * 1024]u8 = undefined;
+    var complete_len: usize = 0;
+    var chunk: [127]u8 = undefined;
+    while (true) {
+        const result = try renderPage(&store, &assets, &state, &chunk);
+        @memcpy(complete[complete_len..][0..result.length], chunk[0..result.length]);
+        complete_len += result.length;
+        if (result.done) break;
+    }
+    const rendered = complete[0..complete_len];
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<title>Monit metrics</title>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "request.&lt;duration&gt;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "duration &amp; latency") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "ab000000000000000000000000000000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "##") == null);
+    try std.testing.expect(std.mem.endsWith(u8, rendered, "</html>\n"));
 }
 
 test "metric eviction terminates the retained chronological chain" {
