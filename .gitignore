@@ -1,0 +1,39 @@
+# Zig build output and local caches
+/.zig-cache/
+/zig-cache/
+/zig-out/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+
+# Bun, Node.js, Tailwind, and frontend build output
+/node_modules/
+/.bun/
+/.npm/
+/.yarn/
+/.pnpm-store/
+/.cache/
+/dist/
+/coverage/
+*.tsbuildinfo
+*.log
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Editors and operating systems
+/.idea/
+/.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

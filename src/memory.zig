@@ -1,0 +1,127 @@
+const std = @import("std");
+
+pub const response_bytes_per_client = 1024;
+pub const connection_state_reservation = 256;
+pub const pollfd_reservation = 16;
+pub const max_inflight_request_slots = 4;
+pub const runtime_capacity = 64 * 1024;
+const pool_slack = 4096;
+
+pub const Pool = struct {
+    offset: usize,
+    capacity: usize,
+    used: usize = 0,
+    high_water: usize = 0,
+
+    pub fn slice(self: Pool, heap: []u8) []u8 {
+        return heap[self.offset..][0..self.capacity];
+    }
+};
+
+pub const StorageBudget = struct {
+    logs: usize,
+    traces: usize,
+    metrics: usize,
+
+    pub fn total(self: StorageBudget) !usize {
+        return add(try add(self.logs, self.traces), self.metrics);
+    }
+
+    pub fn split(total_bytes: usize) StorageBudget {
+        const logs = fraction(total_bytes, 3, 8);
+        const traces = total_bytes / 2;
+        return .{ .logs = logs, .traces = traces, .metrics = total_bytes - logs - traces };
+    }
+};
+
+pub const OperationalLimits = struct {
+    max_clients: usize,
+    max_header_bytes: usize,
+    max_request_bytes: usize,
+};
+
+pub const Layout = struct {
+    total: usize,
+    storage: Pool,
+    logs: Pool,
+    traces: Pool,
+    metrics: Pool,
+    ingestion: Pool,
+    serving: Pool,
+    runtime: Pool,
+    ingestion_slots: usize,
+
+    pub fn calculate(budget: StorageBudget, limits: OperationalLimits) !Layout {
+        const storage_capacity = try budget.total();
+        const ingestion_slots = @min(limits.max_clients, max_inflight_request_slots);
+
+        var ingestion_capacity: usize = pool_slack;
+        ingestion_capacity = try add(ingestion_capacity, try mul(ingestion_slots, @sizeOf(?usize)));
+        ingestion_capacity = try add(ingestion_capacity, try mul(ingestion_slots, limits.max_request_bytes));
+
+        var per_client: usize = connection_state_reservation;
+        per_client = try add(per_client, limits.max_header_bytes);
+        per_client = try add(per_client, response_bytes_per_client);
+        per_client = try add(per_client, pollfd_reservation);
+        var serving_capacity = try add(pool_slack, try mul(limits.max_clients, per_client));
+        serving_capacity = try add(serving_capacity, 2 * pollfd_reservation);
+
+        const operational_capacity = try add(try add(ingestion_capacity, serving_capacity), runtime_capacity);
+        const total = try add(storage_capacity, operational_capacity);
+
+        const logs_offset: usize = 0;
+        const traces_offset = try add(logs_offset, budget.logs);
+        const metrics_offset = try add(traces_offset, budget.traces);
+        const ingestion_offset = storage_capacity;
+        const serving_offset = try add(ingestion_offset, ingestion_capacity);
+        const runtime_offset = try add(serving_offset, serving_capacity);
+
+        return .{
+            .total = total,
+            .storage = .{ .offset = 0, .capacity = storage_capacity },
+            .logs = .{ .offset = logs_offset, .capacity = budget.logs },
+            .traces = .{ .offset = traces_offset, .capacity = budget.traces },
+            .metrics = .{ .offset = metrics_offset, .capacity = budget.metrics },
+            .ingestion = .{ .offset = ingestion_offset, .capacity = ingestion_capacity },
+            .serving = .{ .offset = serving_offset, .capacity = serving_capacity },
+            .runtime = .{ .offset = runtime_offset, .capacity = runtime_capacity },
+            .ingestion_slots = ingestion_slots,
+        };
+    }
+
+    pub fn operationalCapacity(self: Layout) usize {
+        return self.ingestion.capacity + self.serving.capacity + self.runtime.capacity;
+    }
+};
+
+fn fraction(total: usize, numerator: usize, denominator: usize) usize {
+    return total / denominator * numerator + total % denominator * numerator / denominator;
+}
+
+fn mul(a: usize, b: usize) !usize {
+    return std.math.mul(usize, a, b) catch error.MemorySizeOverflow;
+}
+
+fn add(a: usize, b: usize) !usize {
+    return std.math.add(usize, a, b) catch error.MemorySizeOverflow;
+}
+
+test "layout adds derived operational memory to signal storage" {
+    const budget = StorageBudget.split(256 * 1024 * 1024);
+    const layout = try Layout.calculate(budget, .{
+        .max_clients = 64,
+        .max_header_bytes = 16 * 1024,
+        .max_request_bytes = 4 * 1024 * 1024,
+    });
+    try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024), layout.storage.capacity);
+    try std.testing.expectEqual(layout.total, layout.runtime.offset + layout.runtime.capacity);
+    try std.testing.expectEqual(@as(usize, 4), layout.ingestion_slots);
+    try std.testing.expect(layout.operationalCapacity() > 16 * 1024 * 1024);
+}
+
+test "storage split assigns three eighths, one half, and one eighth" {
+    const budget = StorageBudget.split(256 * 1024 * 1024);
+    try std.testing.expectEqual(@as(usize, 96 * 1024 * 1024), budget.logs);
+    try std.testing.expectEqual(@as(usize, 128 * 1024 * 1024), budget.traces);
+    try std.testing.expectEqual(@as(usize, 32 * 1024 * 1024), budget.metrics);
+}
