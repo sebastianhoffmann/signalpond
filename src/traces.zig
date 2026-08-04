@@ -875,6 +875,10 @@ test "trace detail streams every retained span for one trace" {
         if (result.done) break;
     }
     const detail = complete[0..complete_len];
+    const first_span_start = std.mem.indexOf(u8, detail, "<details data-trace-span").?;
+    const first_span_tag_end = std.mem.indexOfPos(u8, detail, first_span_start, ">").?;
+    try std.testing.expect(std.mem.indexOf(u8, detail[first_span_start..first_span_tag_end], " open") == null);
+    try std.testing.expect(std.mem.indexOf(u8, detail, "group-open:rotate-90") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "title=\"root\">root</div>") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "title=\"child\">child</div>") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "data-parent-span-id=\"0100000000000000\"") != null);
