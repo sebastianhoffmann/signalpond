@@ -17,6 +17,26 @@ pub const Limits = struct {
     max_items: u64 = 1_000_000,
 };
 
+pub const Item = struct {
+    signal: Signal,
+    resource: []const u8,
+    scope: []const u8,
+    record: []const u8,
+    auxiliary: []const u8 = &.{},
+    timestamp: u64 = 0,
+    end_timestamp: u64 = 0,
+    key: [16]u8 = @splat(0),
+    secondary: [8]u8 = @splat(0),
+    parent_span_id: [8]u8 = @splat(0),
+    kind: u8 = 0,
+    severity: i32 = 0,
+    metric_name: []const u8 = &.{},
+    metric_description: []const u8 = &.{},
+    metric_unit: []const u8 = &.{},
+    metric_temporality: u8 = 0,
+    metric_monotonic: bool = false,
+};
+
 const Kind = enum {
     export_logs,
     export_traces,
@@ -333,6 +353,209 @@ fn rule(kind: Kind, number: u29) ?Rule {
     };
 }
 
+pub fn visitItems(signal: Signal, body: []const u8, visitor: anytype) !void {
+    var root = protobuf.Reader.init(body);
+    while (try root.next()) |field| {
+        if (field.number != 1 or field.wire() != .bytes) continue;
+        try visitResourceGroup(signal, field.value.bytes, visitor);
+    }
+}
+
+fn visitResourceGroup(signal: Signal, input: []const u8, visitor: anytype) !void {
+    var resource: []const u8 = &.{};
+    var first = protobuf.Reader.init(input);
+    while (try first.next()) |field| {
+        if (field.number == 1 and field.wire() == .bytes) resource = field.value.bytes;
+    }
+    var reader = protobuf.Reader.init(input);
+    while (try reader.next()) |field| {
+        if (field.number == 2 and field.wire() == .bytes)
+            try visitScopeGroup(signal, resource, field.value.bytes, visitor);
+    }
+}
+
+fn visitScopeGroup(signal: Signal, resource: []const u8, input: []const u8, visitor: anytype) !void {
+    var scope: []const u8 = &.{};
+    var first = protobuf.Reader.init(input);
+    while (try first.next()) |field| {
+        if (field.number == 1 and field.wire() == .bytes) scope = field.value.bytes;
+    }
+    var reader = protobuf.Reader.init(input);
+    while (try reader.next()) |field| {
+        if (field.number != 2 or field.wire() != .bytes) continue;
+        switch (signal) {
+            .logs => try visitor.onItem(logItem(resource, scope, field.value.bytes)),
+            .traces => try visitor.onItem(spanItem(resource, scope, field.value.bytes)),
+            .metrics => try visitMetric(resource, scope, field.value.bytes, visitor),
+        }
+    }
+}
+
+fn visitMetric(resource: []const u8, scope: []const u8, metric: []const u8, visitor: anytype) !void {
+    var reader = protobuf.Reader.init(metric);
+    while (try reader.next()) |field| {
+        if (field.wire() != .bytes) continue;
+        const kind: u8 = switch (field.number) {
+            5 => 1, // gauge
+            7 => 2, // sum
+            9 => 3, // histogram
+            10 => 4, // exponential histogram
+            11 => 5, // summary
+            else => continue,
+        };
+        var points = protobuf.Reader.init(field.value.bytes);
+        while (try points.next()) |point| {
+            if (point.number != 1 or point.wire() != .bytes) continue;
+            var item = pointItem(resource, scope, metric, point.value.bytes, kind);
+            item.key = seriesKey(resource, scope, metric, point.value.bytes, kind);
+            try visitor.onItem(item);
+        }
+    }
+}
+
+fn logItem(resource: []const u8, scope: []const u8, record: []const u8) Item {
+    var result: Item = .{ .signal = .logs, .resource = resource, .scope = scope, .record = record };
+    var reader = protobuf.Reader.init(record);
+    while (reader.next() catch null) |field| switch (field.number) {
+        1 => if (field.wire() == .fixed64) {
+            result.timestamp = field.value.fixed64;
+        },
+        11 => if (field.wire() == .fixed64) {
+            result.end_timestamp = field.value.fixed64;
+        },
+        2 => if (field.wire() == .varint) {
+            result.severity = @intCast(@min(field.value.varint, std.math.maxInt(i32)));
+        },
+        9 => if (field.wire() == .bytes) copyId(16, &result.key, field.value.bytes),
+        10 => if (field.wire() == .bytes) copyId(8, &result.secondary, field.value.bytes),
+        else => {},
+    };
+    return result;
+}
+
+fn spanItem(resource: []const u8, scope: []const u8, record: []const u8) Item {
+    var result: Item = .{ .signal = .traces, .resource = resource, .scope = scope, .record = record };
+    var reader = protobuf.Reader.init(record);
+    while (reader.next() catch null) |field| switch (field.number) {
+        1 => if (field.wire() == .bytes) copyId(16, &result.key, field.value.bytes),
+        2 => if (field.wire() == .bytes) copyId(8, &result.secondary, field.value.bytes),
+        4 => if (field.wire() == .bytes) copyId(8, &result.parent_span_id, field.value.bytes),
+        6 => if (field.wire() == .varint) {
+            result.kind = @truncate(field.value.varint);
+        },
+        7 => if (field.wire() == .fixed64) {
+            result.timestamp = field.value.fixed64;
+        },
+        8 => if (field.wire() == .fixed64) {
+            result.end_timestamp = field.value.fixed64;
+        },
+        else => {},
+    };
+    return result;
+}
+
+fn pointItem(resource: []const u8, scope: []const u8, metric: []const u8, point: []const u8, kind: u8) Item {
+    var result: Item = .{ .signal = .metrics, .resource = resource, .scope = scope, .record = point, .auxiliary = metric, .kind = kind };
+    var metric_reader = protobuf.Reader.init(metric);
+    while (metric_reader.next() catch null) |field| switch (field.number) {
+        1 => if (field.wire() == .bytes) {
+            result.metric_name = field.value.bytes;
+        },
+        2 => if (field.wire() == .bytes) {
+            result.metric_description = field.value.bytes;
+        },
+        3 => if (field.wire() == .bytes) {
+            result.metric_unit = field.value.bytes;
+        },
+        7, 9, 10 => if (field.wire() == .bytes) {
+            const expected_field: u29 = switch (kind) {
+                2 => 7,
+                3 => 9,
+                4 => 10,
+                else => 0,
+            };
+            if (field.number == expected_field) {
+                var data_reader = protobuf.Reader.init(field.value.bytes);
+                while (data_reader.next() catch null) |property| switch (property.number) {
+                    2 => if (property.wire() == .varint) {
+                        result.metric_temporality = @truncate(property.value.varint);
+                    },
+                    3 => if (kind == 2 and property.wire() == .varint) {
+                        result.metric_monotonic = property.value.varint != 0;
+                    },
+                    else => {},
+                };
+            }
+        },
+        else => {},
+    };
+    var reader = protobuf.Reader.init(point);
+    while (reader.next() catch null) |field| switch (field.number) {
+        2 => if (field.wire() == .fixed64) {
+            result.timestamp = field.value.fixed64;
+        },
+        3 => if (field.wire() == .fixed64) {
+            result.end_timestamp = field.value.fixed64;
+        },
+        else => {},
+    };
+    return result;
+}
+
+fn seriesKey(resource: []const u8, scope: []const u8, metric: []const u8, point: []const u8, kind: u8) [16]u8 {
+    var first = std.hash.Wyhash.init(0);
+    var second = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+    updateHashes(&first, &second, resource);
+    updateHashes(&first, &second, scope);
+    var reader = protobuf.Reader.init(metric);
+    while (reader.next() catch null) |field| {
+        const number: [1]u8 = .{@truncate(field.number)};
+        switch (field.number) {
+            1, 2, 3 => if (field.wire() == .bytes) {
+                updateHashes(&first, &second, &number);
+                updateHashes(&first, &second, field.value.bytes);
+            },
+            5, 7, 9, 10, 11 => if (field.wire() == .bytes) {
+                updateHashes(&first, &second, &number);
+                var data = protobuf.Reader.init(field.value.bytes);
+                while (data.next() catch null) |property| {
+                    if (property.number == 1 or property.wire() != .varint) continue;
+                    const encoded = std.mem.nativeToLittle(u64, property.value.varint);
+                    updateHashes(&first, &second, std.mem.asBytes(&encoded));
+                }
+            },
+            else => {},
+        }
+    }
+    const attributes_field: u29 = switch (kind) {
+        1, 2, 5 => 7,
+        3 => 9,
+        4 => 1,
+        else => 0,
+    };
+    var point_reader = protobuf.Reader.init(point);
+    while (point_reader.next() catch null) |field| {
+        if (field.number == attributes_field and field.wire() == .bytes) {
+            updateHashes(&first, &second, field.value.bytes);
+        }
+    }
+    var result: [16]u8 = undefined;
+    const a = std.mem.nativeToLittle(u64, first.final());
+    const b = std.mem.nativeToLittle(u64, second.final());
+    @memcpy(result[0..8], std.mem.asBytes(&a));
+    @memcpy(result[8..16], std.mem.asBytes(&b));
+    return result;
+}
+
+fn updateHashes(first: *std.hash.Wyhash, second: *std.hash.Wyhash, input: []const u8) void {
+    first.update(input);
+    second.update(input);
+}
+
+fn copyId(comptime length: usize, output: *[length]u8, input: []const u8) void {
+    if (input.len == length) @memcpy(output, input);
+}
+
 pub fn encodeSuccess(output: []u8, rejected: u64, message: []const u8) ![]const u8 {
     if (rejected == 0 and message.len == 0) return output[0..0];
     var nested: [512]u8 = undefined;
@@ -379,6 +602,89 @@ test "stock .NET OTLP exporter fixtures decode" {
     try std.testing.expectEqual(@as(u64, 1), trace_stats.spans);
     const metric_stats = try decode(.metrics, fixtures.metrics, .{});
     try std.testing.expectEqual(@as(u64, 1), metric_stats.metric_points);
+}
+
+test "item visitor emits stock exporter records and points" {
+    const fixtures = @import("otlp_dotnet_fixture");
+    const Counter = struct {
+        count: usize = 0,
+        fn onItem(self: *@This(), _: Item) !void {
+            self.count += 1;
+        }
+    };
+    var logs: Counter = .{};
+    try visitItems(.logs, fixtures.logs, &logs);
+    try std.testing.expectEqual(@as(usize, 1), logs.count);
+    var traces: Counter = .{};
+    try visitItems(.traces, fixtures.traces, &traces);
+    try std.testing.expectEqual(@as(usize, 1), traces.count);
+    var metrics: Counter = .{};
+    try visitItems(.metrics, fixtures.metrics, &metrics);
+    try std.testing.expectEqual(@as(usize, 1), metrics.count);
+}
+
+test "stock exporter metric points enter deduplicated metric storage" {
+    const metric_storage = @import("metrics.zig");
+    const fixtures = @import("otlp_dotnet_fixture");
+    var metadata: [64 * 1024]u8 = undefined;
+    var metric_store = try metric_storage.Store.init(&metadata, std.heap.pageSize());
+    defer metric_store.deinit();
+
+    const Sink = struct {
+        store: *metric_storage.Store,
+
+        fn onItem(self: *@This(), item: Item) !void {
+            _ = try self.store.insert(.{
+                .key = item.key,
+                .resource = item.resource,
+                .scope = item.scope,
+                .name = item.metric_name,
+                .description = item.metric_description,
+                .unit = item.metric_unit,
+                .point = item.record,
+                .timestamp = item.timestamp,
+                .start_timestamp = item.end_timestamp,
+                .kind = item.kind,
+                .temporality = item.metric_temporality,
+                .monotonic = item.metric_monotonic,
+            });
+        }
+    };
+    var sink: Sink = .{ .store = &metric_store };
+    try visitItems(.metrics, fixtures.metrics, &sink);
+
+    try std.testing.expectEqual(@as(usize, 1), metric_store.count);
+    try std.testing.expectEqual(@as(usize, 1), metric_store.series_count);
+    const view = metric_store.get(metric_store.newestHandle().?).?;
+    try std.testing.expect(view.primary.len != 0);
+    try std.testing.expect(view.parts.item.len != 0);
+}
+
+test "metric series key excludes point values and timestamps" {
+    const first = [_]u8{ 0x0a, 0x01, 'x', 0x2a, 0x0c, 0x0a, 0x0a, 0x19, 1, 0, 0, 0, 0, 0, 0, 0 };
+    const second = [_]u8{ 0x0a, 0x01, 'x', 0x2a, 0x0c, 0x0a, 0x0a, 0x19, 2, 0, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expectEqualSlices(u8, &seriesKey(&.{}, &.{}, &first, &.{}, 1), &seriesKey(&.{}, &.{}, &second, &.{}, 1));
+}
+
+test "metric series key includes point attributes" {
+    const first_point = [_]u8{ 0x3a, 0x03, 0x0a, 0x01, 'a' };
+    const second_point = [_]u8{ 0x3a, 0x03, 0x0a, 0x01, 'b' };
+    const first = seriesKey(&.{}, &.{}, &.{}, &first_point, 1);
+    const second = seriesKey(&.{}, &.{}, &.{}, &second_point, 1);
+    try std.testing.expect(!std.mem.eql(u8, &first, &second));
+}
+
+test "span item extracts parent span id" {
+    const record = [_]u8{ 0x22, 0x08, 1, 2, 3, 4, 5, 6, 7, 8 };
+    const item = spanItem(&.{}, &.{}, &record);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &item.parent_span_id);
+}
+
+test "metric item extracts sum temporality and monotonicity" {
+    const metric = [_]u8{ 0x3a, 0x04, 0x10, 0x02, 0x18, 0x01 };
+    const item = pointItem(&.{}, &.{}, &metric, &.{}, 2);
+    try std.testing.expectEqual(@as(u8, 2), item.metric_temporality);
+    try std.testing.expect(item.metric_monotonic);
 }
 
 test "unknown fields are skipped and known wrong wire types fail" {

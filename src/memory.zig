@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const response_bytes_per_client = 1024;
+pub const response_bytes_per_client = 2048;
 pub const connection_state_reservation = 256;
 pub const pollfd_reservation = 16;
 pub const max_inflight_request_slots = 4;
@@ -41,11 +41,20 @@ pub const OperationalLimits = struct {
 };
 
 pub const Layout = struct {
+    /// Bytes allocated from the process allocator for metadata, metrics, and
+    /// operational pools. Mirrored log/trace payload mappings are separate.
     total: usize,
+    /// Total configured signal storage, including mirrored payload mappings.
     storage: Pool,
+    /// Fixed log descriptors. The remainder of the log budget is payload.
     logs: Pool,
+    logs_payload_capacity: usize,
+    /// Fixed span descriptors and trace index. The remainder is payload.
     traces: Pool,
+    traces_payload_capacity: usize,
+    /// Fixed metric series, indexes, and point descriptors.
     metrics: Pool,
+    metrics_payload_capacity: usize,
     ingestion: Pool,
     serving: Pool,
     runtime: Pool,
@@ -54,6 +63,15 @@ pub const Layout = struct {
     pub fn calculate(budget: StorageBudget, limits: OperationalLimits) !Layout {
         const storage_capacity = try budget.total();
         const ingestion_slots = @min(limits.max_clients, max_inflight_request_slots);
+
+        const page_size = std.heap.pageSize();
+        const logs_payload_capacity = std.mem.alignBackward(usize, fraction(budget.logs, 3, 4), page_size);
+        const traces_payload_capacity = std.mem.alignBackward(usize, fraction(budget.traces, 3, 4), page_size);
+        const metrics_payload_capacity = std.mem.alignBackward(usize, fraction(budget.metrics, 3, 4), page_size);
+        if (logs_payload_capacity == 0 or traces_payload_capacity == 0 or metrics_payload_capacity == 0) return error.MemoryBudgetTooSmall;
+        const logs_metadata_capacity = budget.logs - logs_payload_capacity;
+        const traces_metadata_capacity = budget.traces - traces_payload_capacity;
+        const metrics_metadata_capacity = budget.metrics - metrics_payload_capacity;
 
         var ingestion_capacity: usize = pool_slack;
         ingestion_capacity = try add(ingestion_capacity, try mul(ingestion_slots, @sizeOf(?usize)));
@@ -66,22 +84,26 @@ pub const Layout = struct {
         var serving_capacity = try add(pool_slack, try mul(limits.max_clients, per_client));
         serving_capacity = try add(serving_capacity, 2 * pollfd_reservation);
 
+        const heap_storage_capacity = try add(try add(logs_metadata_capacity, traces_metadata_capacity), metrics_metadata_capacity);
         const operational_capacity = try add(try add(ingestion_capacity, serving_capacity), runtime_capacity);
-        const total = try add(storage_capacity, operational_capacity);
+        const total = try add(heap_storage_capacity, operational_capacity);
 
         const logs_offset: usize = 0;
-        const traces_offset = try add(logs_offset, budget.logs);
-        const metrics_offset = try add(traces_offset, budget.traces);
-        const ingestion_offset = storage_capacity;
+        const traces_offset = try add(logs_offset, logs_metadata_capacity);
+        const metrics_offset = try add(traces_offset, traces_metadata_capacity);
+        const ingestion_offset = try add(metrics_offset, metrics_metadata_capacity);
         const serving_offset = try add(ingestion_offset, ingestion_capacity);
         const runtime_offset = try add(serving_offset, serving_capacity);
 
         return .{
             .total = total,
             .storage = .{ .offset = 0, .capacity = storage_capacity },
-            .logs = .{ .offset = logs_offset, .capacity = budget.logs },
-            .traces = .{ .offset = traces_offset, .capacity = budget.traces },
-            .metrics = .{ .offset = metrics_offset, .capacity = budget.metrics },
+            .logs = .{ .offset = logs_offset, .capacity = logs_metadata_capacity },
+            .logs_payload_capacity = logs_payload_capacity,
+            .traces = .{ .offset = traces_offset, .capacity = traces_metadata_capacity },
+            .traces_payload_capacity = traces_payload_capacity,
+            .metrics = .{ .offset = metrics_offset, .capacity = metrics_metadata_capacity },
+            .metrics_payload_capacity = metrics_payload_capacity,
             .ingestion = .{ .offset = ingestion_offset, .capacity = ingestion_capacity },
             .serving = .{ .offset = serving_offset, .capacity = serving_capacity },
             .runtime = .{ .offset = runtime_offset, .capacity = runtime_capacity },
@@ -91,6 +113,10 @@ pub const Layout = struct {
 
     pub fn operationalCapacity(self: Layout) usize {
         return self.ingestion.capacity + self.serving.capacity + self.runtime.capacity;
+    }
+
+    pub fn totalMemoryCapacity(self: Layout) usize {
+        return self.storage.capacity + self.operationalCapacity();
     }
 };
 
@@ -115,6 +141,14 @@ test "layout adds derived operational memory to signal storage" {
     });
     try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024), layout.storage.capacity);
     try std.testing.expectEqual(layout.total, layout.runtime.offset + layout.runtime.capacity);
+    try std.testing.expectEqual(@as(usize, 72 * 1024 * 1024), layout.logs_payload_capacity);
+    try std.testing.expectEqual(@as(usize, 96 * 1024 * 1024), layout.traces_payload_capacity);
+    try std.testing.expectEqual(@as(usize, 24 * 1024 * 1024), layout.metrics_payload_capacity);
+    try std.testing.expectEqual(budget.logs, layout.logs.capacity + layout.logs_payload_capacity);
+    try std.testing.expectEqual(budget.traces, layout.traces.capacity + layout.traces_payload_capacity);
+    try std.testing.expectEqual(budget.metrics, layout.metrics.capacity + layout.metrics_payload_capacity);
+    try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024) + layout.operationalCapacity(), layout.totalMemoryCapacity());
+    try std.testing.expect(layout.total < layout.totalMemoryCapacity());
     try std.testing.expectEqual(@as(usize, 4), layout.ingestion_slots);
     try std.testing.expect(layout.operationalCapacity() > 16 * 1024 * 1024);
 }

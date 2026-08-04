@@ -1,7 +1,11 @@
 const std = @import("std");
 const config_mod = @import("config.zig");
+const html = @import("html.zig");
+const logs = @import("logs.zig");
 const memory = @import("memory.zig");
+const metrics = @import("metrics.zig");
 const server_mod = @import("server.zig");
+const traces = @import("traces.zig");
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -19,9 +23,8 @@ pub fn main(init: std.process.Init) !void {
 
     const layout = try config.memoryLayout();
 
-    // This is the only application allocation after argument parsing. It is
-    // the requested retention storage plus operational memory derived from
-    // the configured request and connection limits.
+    // Fixed descriptors, indexes, metric series, and operational pools live
+    // here. Variable signal payload bytes use separately owned mappings.
     const heap = try init.gpa.alloc(u8, layout.total);
     defer init.gpa.free(heap);
     @memset(heap, 0);
@@ -34,7 +37,7 @@ pub fn main(init: std.process.Init) !void {
     const stderr = &stderr_file.interface;
     try stderr.print(
         "Monit 0.1.0-dev\nfixed heap: {d} bytes at 0x{x}\nstorage:    {d} bytes (logs {d}, traces {d}, metrics {d})\noperational:{d} bytes\notlp/http: {d}.{d}.{d}.{d}:{d}\nui/http:   {d}.{d}.{d}.{d}:{d}\nconnection slots: {d}; ingestion slots: {d}\n",
-        .{ heap.len, @intFromPtr(heap.ptr), layout.storage.capacity, layout.logs.capacity, layout.traces.capacity, layout.metrics.capacity, layout.operationalCapacity(), config.otlp_http.host[0], config.otlp_http.host[1], config.otlp_http.host[2], config.otlp_http.host[3], config.otlp_http.port, config.http.host[0], config.http.host[1], config.http.host[2], config.http.host[3], config.http.port, config.max_clients, layout.ingestion_slots },
+        .{ heap.len, @intFromPtr(heap.ptr), layout.storage.capacity, config.logs_memory_bytes, config.traces_memory_bytes, config.metrics_memory_bytes, layout.operationalCapacity(), config.otlp_http.host[0], config.otlp_http.host[1], config.otlp_http.host[2], config.otlp_http.host[3], config.otlp_http.port, config.http.host[0], config.http.host[1], config.http.host[2], config.http.host[3], config.http.port, config.max_clients, layout.ingestion_slots },
     );
     try stderr.flush();
 
@@ -48,10 +51,10 @@ fn printUsage(io: std.Io) void {
     const writer = &file_writer.interface;
     writer.writeAll(
         "usage: monit [options]\n\n" ++
-            "  --storage-memory SIZE configurable telemetry storage (default 256MiB)\n" ++
-            "  --logs-memory SIZE    explicit log storage; requires all signal sizes\n" ++
-            "  --traces-memory SIZE  explicit trace storage; requires all signal sizes\n" ++
-            "  --metrics-memory SIZE explicit metric storage; requires all signal sizes\n" ++
+            "  --storage-memory SIZE telemetry storage (default 256MiB; minimum 512KiB)\n" ++
+            "  --logs-memory SIZE    explicit log storage; minimum 64KiB; requires all signal sizes\n" ++
+            "  --traces-memory SIZE  explicit trace storage; minimum 64KiB; requires all signal sizes\n" ++
+            "  --metrics-memory SIZE explicit metric storage; minimum 64KiB; requires all signal sizes\n" ++
             "  --memory SIZE         compatibility alias for --storage-memory\n" ++
             "  --otlp-http IP:PORT   OTLP listener (default 0.0.0.0:4318)\n" ++
             "  --http IP:PORT        UI/API listener (default 127.0.0.1:18888)\n" ++
@@ -65,6 +68,10 @@ fn printUsage(io: std.Io) void {
 
 test {
     _ = config_mod;
+    _ = html;
     _ = memory;
     _ = server_mod;
+    _ = logs;
+    _ = traces;
+    _ = metrics;
 }

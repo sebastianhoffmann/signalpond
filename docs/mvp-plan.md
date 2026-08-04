@@ -96,7 +96,7 @@ bounded HTTP reader -> OTLP decoder -> normalizer -> signal stores
                                               v
                                        bounded indexes
                                               |
-browser <--- embedded UI + snapshot JSON + SSE live notifications
+browser <--- streamed server-rendered HTML + SSE new-telemetry events
 ```
 
 Use a single-threaded event loop for the MVP. It gives one owner for all ring buffers and indexes, removes locking from the memory model, and makes admission/eviction deterministic. Slow socket I/O must be non-blocking, and per-connection work must have a budget so a large export or slow browser cannot starve other connections. Multiple ingestion threads can be considered later only if measurements show the event loop is inadequate.
@@ -106,38 +106,41 @@ The code should have clear packages even though it produces one executable:
 - `config`: CLI/environment parsing and budget validation.
 - `server`: non-blocking HTTP parsing, routing, limits, and connection slots.
 - `otlp`: pinned Protobuf schemas, purpose-built bounded decoder, and response encoder.
-- `model`: compact normalized records and value representation.
-- `store`: circular metadata tables, byte arenas, indexes, and eviction.
-- `query`: bounded snapshot/filter/detail reads.
+- `logs`: log descriptors, payload ownership, and log retention.
+- `traces`: span descriptors, trace indexing, payload ownership, and retention.
+- `metrics`: metric series, point descriptors, series indexing, and retention.
+- `payload_ring`: shared sequential allocation/reclamation over mirrored memory.
 - `stream`: live-update cursors and slow-client handling.
-- `web`: embedded assets and HTTP/API handlers.
+- `web`: streaming HTML routes, embedded assets, status JSON, and SSE handlers.
 - `main`: memory partitioning, startup, event loop, and shutdown.
 
 ## 6. Fixed-memory design
 
 ### 6.1 Startup reservation
 
-During initialization, reserve one application heap containing two categories:
+During initialization, reserve fixed application memory containing two categories:
 
 - **Storage memory**, explicitly configured by the user and used only for logs, traces, metrics, and the indexes belonging to those signals. `--storage-memory` uses a default 3/8 logs, 1/2 traces, and 1/8 metrics split. Supplying all of `--logs-memory`, `--traces-memory`, and `--metrics-memory` selects exact per-signal capacities instead.
 - **Operational memory**, calculated from bounded request, header, connection, and in-flight-request limits. It contains request buffers, HTTP state, response buffers, connection tables, decode scratch, and a small runtime reserve. It is added to rather than subtracted from the requested storage capacity.
 
-Once initialized, runtime code receives only allocators/pools backed by that heap; there is no fallback general-purpose allocator and no later heap growth. Allocation failure remains a normal, handled capacity outcome. Indexes are charged to their corresponding signal storage because their useful capacity scales with retained records.
+Fixed descriptors, indexes, metric series, and operational pools are carved from one application heap. Variable signal payloads use separately owned, fixed-size Linux `memfd` mappings mirrored into adjacent virtual ranges. Descriptor/index bytes plus physical payload capacity equal the configured budget for each signal; the second virtual mapping does not double physical capacity. There is no fallback general-purpose allocator and no later heap growth. Allocation failure remains a normal, handled capacity outcome. Indexes are charged to their corresponding signal storage because their useful capacity scales with retained records.
 
-The reported memory figure distinguishes total fixed application heap, configured storage, calculated operational memory, and each constituent pool. These figures exclude executable/mapped pages, thread stacks, allocator bookkeeping, and unavoidable kernel/socket memory; the goal is a fixed application heap, not a byte-for-byte fixed whole-process RSS.
+The reported memory figure distinguishes total fixed application memory, configured storage, calculated operational memory, and each constituent pool. These figures exclude executable pages, thread stacks, allocator bookkeeping, and unavoidable kernel/socket memory; the goal is fixed application-controlled memory, not a byte-for-byte fixed whole-process RSS.
 
 Tests should install a deliberately failing allocator as the global/fallback allocator immediately after initialization. Soak tests should assert that the address and size of the reserved heap never change and that all pool high-water marks remain within their startup partitions.
 
 ### 6.2 Storage layout
 
-Each signal gets:
+Logs and traces get:
 
 - A circular array of fixed-size record descriptors.
-- A circular byte arena for variable-length content such as names, bodies, attributes, events, and links.
+- A mirrored circular byte arena for variable-length content such as names, bodies, attributes, events, and links, so wrapped allocations are still contiguous slices.
 - Monotonic sequence numbers and generation-tagged handles so overwritten slots cannot be mistaken for live records.
 - Fixed-capacity open-addressed indexes whose stale generation handles are ignored and lazily replaced.
 
 Records own a compact encoded blob rather than many individual allocations. Insertion computes the required size before committing. To make room, it evicts the oldest complete records until both a descriptor and a suitable byte range are available. A single record larger than the per-record/request limit is rejected rather than evicting the entire store.
+
+Metrics instead use a fixed series table, a fixed point-descriptor ring, and a mirrored point-payload buffer. Resource, scope, metric name, description, unit, type, and series identity are retained once per series. Repeated points reference that generation-checked series entry and store only their point-specific protobuf payload.
 
 Avoid global string interning in the first implementation: reclaiming interned strings safely under independent ring lifetimes adds substantial complexity. A small bounded dictionary for common resource keys can be evaluated after profiling.
 
@@ -147,7 +150,7 @@ Avoid global string interning in the first implementation: reclaiming interned s
 - **Spans:** one descriptor per span, retaining identity/parentage, times, kind, status, attributes, events, links, resource, and scope. A fixed trace index maps a trace ID to a generation-safe chain/list of currently retained spans. Incomplete traces are normal because spans arrive out of order and can be independently evicted.
 - **Metrics:** store recent OTLP data points, not a second unbounded aggregation system. The series key is metric identity plus resource/scope and point attributes. Preserve metric type, temporality, monotonicity, timestamps, values, histogram buckets, quantiles, and exemplars when they fit configured limits. The UI plots retained points. Derived rates and histogram visualization can be bounded query-time calculations.
 
-Resource and scope fields may initially be copied into every record for simple lifetime rules. If that overhead proves material, introduce generation-counted resource/scope tables in a later optimization.
+Resource and scope fields may initially be copied into every log/span record for simple lifetime rules. Metric resource and scope fields are stored once per series. If the remaining overhead proves material, introduce generation-counted resource/scope tables in a later optimization.
 
 ### 6.4 Backpressure and overload behavior
 
@@ -159,7 +162,7 @@ Every limit needs a deterministic outcome and a counter:
 - Valid request with some unacceptable records/points: accept the rest and return `200` with `partial_success` and the correct rejected count.
 - No free in-flight request slot: return `429` or `503` with `Retry-After`.
 - Store full: evict oldest eligible records, increment eviction counters, then accept the new data.
-- SSE client falls behind the retained sequence or exhausts its bounded output allowance: send a reset/gap event if possible, then have it refetch a snapshot; disconnect persistently slow clients.
+- SSE client falls behind the retained sequence or exhausts its bounded output allowance: send a reset/gap event if possible, then have it reload the relevant server-rendered page; disconnect persistently slow clients.
 
 Overwriting old data is expected retention behavior. Rejecting new valid data should occur only for item-size, structural-limit, or temporary ingestion-capacity reasons.
 
@@ -214,31 +217,34 @@ Exit criterion: the server starts with a declared budget, serves health/status, 
 
 Exit criterion: stock exporters can send uncompressed OTLP/HTTP protobuf batches and receive protocol-correct acknowledgements.
 
-### Milestone B2 — bounded stores and queries
+### Milestone B2 — bounded stores and streaming HTML proof
 
 - Implement descriptor rings, byte arenas, atomic insert/rollback semantics, generation handles, and eviction counters.
 - Normalize and retain logs, spans, and metric points with explicit per-field/per-item caps.
 - Build trace/correlation and metric-series indexes.
 - Add invariant/property tests for wraparound, stale handles, partial inserts, out-of-order spans, and tiny-memory configurations.
-- Add bounded JSON endpoints:
-  - `GET /api/v1/logs?before=&limit=`
-  - `GET /api/v1/traces?before=&limit=`
-  - `GET /api/v1/traces/{trace_id}`
-  - `GET /api/v1/metrics?before=&limit=`
-  - `GET /api/v1/metrics/{series_id}`
-  - `GET /api/v1/status`
+- Add deliberately unstyled server-rendered pages:
+  - `GET /` responds `302 Found` with `Location: /traces`
+  - `GET /logs`
+  - `GET /traces`
+  - `GET /metrics`
+- Each route reaches directly into the corresponding store and incrementally writes primary display fields plus every retained resource, scope, record, or point component as lossless HTML text. It must not first collect matches, construct a response model, encode JSON, or buffer the complete page. B2 may use an intentionally crude representation such as hexadecimal for nested protobuf components; the UI milestones replace that diagnostic representation with readable field structure.
+- Keep only traversal/generation state and the current bounded socket-output buffer while a response is in progress. If an entry is evicted before it is written, detect the stale generation safely and continue or emit a plain eviction-gap marker.
+- Extend the existing `GET /api/v1/status` JSON response with retained counts, oldest/newest sequences, evictions, and store capacities. This remains the one machine-readable endpoint because the finished frontend may poll it for operational status.
+- Test incremental rendering across output-buffer boundaries, HTML escaping, disconnect/backpressure resumption, and eviction while a page is being streamed.
 
-All list endpoints use cursor pagination and hard maximum page sizes. Responses include a store generation/sequence range so the client can detect eviction gaps.
+The B2 HTML is intentionally a functionality proof, not a UI design. It may be verbose and ugly; its job is to demonstrate that all retained log, trace, and metric information can be read safely from fixed storage and streamed to a browser without a response-sized allocation.
 
-Exit criterion: a sustained synthetic stream stays within its reserved region, old records are evicted correctly, and retained data can be paged/correlated.
+Exit criterion: a sustained synthetic stream stays within its reserved region, old records are evicted correctly, and `/logs`, `/traces`, and `/metrics` stream the relevant retained data as valid, unstyled HTML.
 
 ### Milestone B3 — live delivery and operational hardening
 
 - Add `GET /api/v1/stream` using Server-Sent Events (SSE).
-- Stream compact invalidation/summary events rather than entire OTLP records; the browser fetches details through the bounded query API.
-- Support SSE event IDs and reconnect; explicitly signal when the requested sequence has already been evicted.
+- Stream actual newly committed log, trace, and metric information rather than invalidations that require a second HTTP request. Events may contain server-rendered HTML fragments for direct insertion by the frontend.
+- Support SSE event IDs and reconnect; if the requested sequence has already been evicted, explicitly signal a gap so the browser can reload its server-rendered page.
+- Keep operational status out of the telemetry stream; the frontend may poll `GET /api/v1/status` at a low frequency.
 - Add ingestion rate/error/eviction counters and a debug diagnostics page or endpoint.
-- Fuzz HTTP framing, Protobuf decoding, normalized blob decoding, and API cursors.
+- Fuzz HTTP framing, Protobuf decoding, normalized blob decoding, streaming HTML escaping, and SSE resume cursors.
 - Add request deadlines, connection idle deadlines, fairness budgets, and clean shutdown behavior.
 
 Exit criterion: the UI can remain live during sustained ingestion, reconnect after interruption, and recover from ring wraparound without server memory growth.
@@ -251,7 +257,8 @@ Use semantic HTML, precompiled Tailwind CSS, and small vanilla ES modules. Tailw
 
 - Responsive application shell with Logs, Traces, and Metrics navigation.
 - Connection state, pause/resume, retained time range, memory pressure, and eviction/drop indicators.
-- Fetch initial snapshots, subscribe to SSE, batch DOM updates on animation frames, and reconnect with backoff.
+- Turn the B2 server-rendered pages into a coherent interface without replacing their direct streaming route implementation.
+- Poll the status endpoint for operational indicators; subscribe to SSE for new telemetry, batch live DOM updates on animation frames, and reconnect with backoff.
 - Keep a bounded number of rows/points in the browser DOM; virtualization is optional if simple windowing performs well.
 - Respect reduced motion and basic keyboard/focus accessibility.
 
@@ -291,7 +298,6 @@ src/
   otlp/
   model/
   store/
-  query/
   web/
 web/
   index.html
@@ -307,10 +313,10 @@ Initial configuration surface:
 
 | Option | Proposed default | Notes |
 |---|---|---|
-| `--storage-memory` | `256MiB` | Retained telemetry and its indexes; operational memory is added |
-| `--logs-memory` | unset | Exact log storage; requires all three per-signal settings |
-| `--traces-memory` | unset | Exact trace storage; requires all three per-signal settings |
-| `--metrics-memory` | unset | Exact metric storage; requires all three per-signal settings |
+| `--storage-memory` | `256MiB` | Retained telemetry and its indexes; minimum `512KiB`; operational memory is added |
+| `--logs-memory` | unset | Exact log storage, minimum `64KiB`; requires all three per-signal settings |
+| `--traces-memory` | unset | Exact trace storage, minimum `64KiB`; requires all three per-signal settings |
+| `--metrics-memory` | unset | Exact metric storage, minimum `64KiB`; requires all three per-signal settings |
 | `--memory` | unset | Compatibility alias for `--storage-memory` |
 | `--otlp-http` | `0.0.0.0:4318` | OTLP/HTTP listener |
 | `--http` | `127.0.0.1:18888` | UI/API listener |
@@ -343,9 +349,9 @@ Benchmark the best qualifying dependency against a minimal purpose-built server 
 ## 10. Verification strategy
 
 - **Unit tests:** Protobuf primitives, each OTLP message family, compact value/blob codec, ring wraparound, indexes, cursor ordering, trace reconstruction, and metric series identity.
-- **Golden tests:** captured requests from multiple official OpenTelemetry SDK exporters and expected normalized/API output.
+- **Golden tests:** captured requests from multiple official OpenTelemetry SDK exporters and expected normalized/rendered output.
 - **Property tests:** arbitrary insertion/eviction sequences maintain capacity and handle-generation invariants.
-- **Fuzz tests:** HTTP parser, Protobuf decoder, decompression once enabled, attribute/value nesting, cursor parsing, and JSON encoder.
+- **Fuzz tests:** HTTP parser, Protobuf decoder, decompression once enabled, attribute/value nesting, store/SSE cursor handling, and streaming HTML escaping.
 - **Compatibility smoke tests:** send logs/traces/metrics from small .NET, Go, JavaScript, and Python samples using only standard OTLP environment variables.
 - **Soak test:** run beyond several complete ring wraparounds under mixed telemetry while browsers connect/disconnect; reserved allocator use and retained counts remain bounded.
 - **Overload test:** oversized batches, too many connections, slow uploads, slow SSE readers, high-cardinality metrics, and deeply nested/large values produce documented responses without corruption.
@@ -359,7 +365,7 @@ The most important release gate is not throughput: it is demonstrating that long
 2. Build B0 and establish the allocator/memory test contract before telemetry features.
 3. Build B1 with logs first, then spans, then metric points, while sharing the common OTLP decoder.
 4. Build B2 and exercise several full ring wraparounds before creating rich UI behavior.
-5. Build B3 and U1 together to validate snapshot-plus-SSE synchronization.
+5. Build B3 and U1 together to validate server-rendered pages plus SSE synchronization.
 6. Add U2, U3, and U4 in that order.
 7. Run compatibility, fuzz, and soak gates; then produce the first single-binary release.
 8. Reassess gzip, OTLP/JSON, OTLP/gRPC, authentication, and performance from real usage.
@@ -376,7 +382,7 @@ The most important release gate is not throughput: it is demonstrating that long
 ### Memory and retention semantics
 
 5. Should the project also publish a best-effort maximum RSS estimate including stacks and OS/network overhead, in addition to the strict fixed-heap guarantee?
-6. What should be the minimum supported heap budget and maximum accepted single request/record? The working default heap budget is `256MiB`.
+6. What should be the maximum accepted single request/record beyond the current bounded defaults?
 7. Is copying resource/scope metadata into each record acceptable for MVP simplicity, despite the memory cost?
 
 ### Telemetry semantics
@@ -404,8 +410,9 @@ Use these decisions until evidence or later discussion changes them:
 - Standard OTLP compatibility, not Aspire-private API compatibility.
 - OTLP/HTTP protobuf on `4318`; gzip next; JSON and gRPC later.
 - Single-threaded, non-blocking runtime.
-- The configured budget is the entire application heap, allocated during initialization, with no fallback allocator or later heap growth.
-- Separate fixed shares for logs, spans, metrics, indexes, ingestion, and UI; make shares configurable later.
+- The configured budget is telemetry storage only. Operational memory is derived from bounded request/client limits and added to the one startup allocation; there is no fallback allocator or later heap growth.
+- Storage is split between logs, traces, and metrics, with each signal paying for its own indexes; aggregate and explicit per-signal capacities are configurable.
+- Reject telemetry storage budgets below `512KiB`; direct small-capacity store tests still exercise tighter wraparound and eviction cases.
 - Capacity-based per-signal eviction, oldest first within each signal.
 - Preserve all stable log/trace/metric structures—including nested `AnyValue`, span events/links, all stable metric point types, and exemplars—subject to explicit depth/count/byte limits.
 - Raw retained metric points plus bounded query-time visualization, not continuous server-side aggregation.
@@ -414,6 +421,6 @@ Use these decisions until evidence or later discussion changes them:
 - CORS/browser OTLP support is useful but post-MVP.
 - Use a purpose-built, schema-aware bounded OTLP Protobuf decoder; do not build a general object-allocating Protobuf runtime.
 - Permit a vendored HTTP dependency only if it passes the boundedness, auditability, and representative performance gate; otherwise implement the narrow required server behavior locally.
-- SSE invalidations/summaries plus paged JSON snapshots/details.
+- Directly streamed server-rendered pages for retained data, status as the sole JSON endpoint, and SSE carrying newly arrived telemetry.
 - Tailwind at build time; no runtime web dependencies.
 - Linux x86_64 first, while avoiding unnecessary platform-specific design.

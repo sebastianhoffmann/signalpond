@@ -1,6 +1,9 @@
 const std = @import("std");
 const memory = @import("memory.zig");
 
+pub const minimum_storage_bytes = 512 * 1024;
+pub const minimum_signal_storage_bytes = 64 * 1024;
+
 pub const Listener = struct {
     host: [4]u8,
     port: u16,
@@ -82,7 +85,8 @@ pub const Config = struct {
     }
 
     pub fn validate(self: Config) !void {
-        if (self.storage_memory_bytes < 1 * 1024 * 1024) return error.MemoryBudgetTooSmall;
+        if (self.storage_memory_bytes < minimum_storage_bytes) return error.StorageBudgetTooSmall;
+        if (self.logs_memory_bytes < minimum_signal_storage_bytes or self.traces_memory_bytes < minimum_signal_storage_bytes or self.metrics_memory_bytes < minimum_signal_storage_bytes) return error.SignalStorageBudgetTooSmall;
         if ((self.storageBudget().total() catch return error.MemorySizeOverflow) != self.storage_memory_bytes) return error.InvalidStorageSplit;
         if (self.max_clients == 0 or self.max_clients > 4096) return error.InvalidClientLimit;
         if (self.max_header_bytes < 1024 or self.max_header_bytes > 64 * 1024) return error.InvalidHeaderLimit;
@@ -142,18 +146,20 @@ test "byte sizes and listeners" {
 }
 
 test "storage memory is split while operational memory is added" {
-    const args = [_][]const u8{ "monit", "--storage-memory", "80MiB", "--max-request", "1MiB" };
+    const args = [_][]const u8{ "monit", "--storage-memory", "160MiB", "--max-request", "1MiB" };
     const config = try Config.parse(&args);
-    try std.testing.expectEqual(@as(usize, 30 * 1024 * 1024), config.logs_memory_bytes);
-    try std.testing.expectEqual(@as(usize, 40 * 1024 * 1024), config.traces_memory_bytes);
-    try std.testing.expectEqual(@as(usize, 10 * 1024 * 1024), config.metrics_memory_bytes);
-    try std.testing.expect((try config.memoryLayout()).total > config.storage_memory_bytes);
+    try std.testing.expectEqual(@as(usize, 60 * 1024 * 1024), config.logs_memory_bytes);
+    try std.testing.expectEqual(@as(usize, 80 * 1024 * 1024), config.traces_memory_bytes);
+    try std.testing.expectEqual(@as(usize, 20 * 1024 * 1024), config.metrics_memory_bytes);
+    const layout = try config.memoryLayout();
+    try std.testing.expect(layout.totalMemoryCapacity() > config.storage_memory_bytes);
+    try std.testing.expect(layout.total < layout.totalMemoryCapacity());
 }
 
 test "signal storage may be configured explicitly" {
-    const args = [_][]const u8{ "monit", "--logs-memory", "12MiB", "--traces-memory", "20MiB", "--metrics-memory", "4MiB" };
+    const args = [_][]const u8{ "monit", "--logs-memory", "48MiB", "--traces-memory", "96MiB", "--metrics-memory", "16MiB" };
     const config = try Config.parse(&args);
-    try std.testing.expectEqual(@as(usize, 36 * 1024 * 1024), config.storage_memory_bytes);
+    try std.testing.expectEqual(@as(usize, 160 * 1024 * 1024), config.storage_memory_bytes);
 }
 
 test "aggregate and per-signal storage settings do not mix" {
@@ -162,12 +168,43 @@ test "aggregate and per-signal storage settings do not mix" {
 }
 
 test "legacy memory alias configures storage" {
-    const args = [_][]const u8{ "monit", "--memory", "16MiB" };
+    const args = [_][]const u8{ "monit", "--memory", "128MiB" };
     const config = try Config.parse(&args);
-    try std.testing.expectEqual(@as(usize, 16 * 1024 * 1024), config.storage_memory_bytes);
+    try std.testing.expectEqual(@as(usize, 128 * 1024 * 1024), config.storage_memory_bytes);
 }
 
 test "partial per-signal storage configuration is rejected" {
     const args = [_][]const u8{ "monit", "--logs-memory", "16MiB" };
     try std.testing.expectError(error.IncompleteSignalStorageSettings, Config.parse(&args));
+}
+
+test "512 KiB storage initializes a usable default split" {
+    const args = [_][]const u8{ "monit", "--storage-memory", "512KiB" };
+    const config = try Config.parse(&args);
+    try std.testing.expectEqual(@as(usize, 192 * 1024), config.logs_memory_bytes);
+    try std.testing.expectEqual(@as(usize, 256 * 1024), config.traces_memory_bytes);
+    try std.testing.expectEqual(@as(usize, 64 * 1024), config.metrics_memory_bytes);
+    const layout = try config.memoryLayout();
+    try std.testing.expect(layout.logs.capacity != 0 and layout.logs_payload_capacity != 0);
+    try std.testing.expect(layout.traces.capacity != 0 and layout.traces_payload_capacity != 0);
+    try std.testing.expect(layout.metrics.capacity != 0 and layout.metrics_payload_capacity != 0);
+
+    const heap = try std.testing.allocator.alloc(u8, layout.total);
+    defer std.testing.allocator.free(heap);
+    var logs = try @import("logs.zig").Store.init(layout.logs.slice(heap), layout.logs_payload_capacity);
+    defer logs.deinit();
+    var traces = try @import("traces.zig").Store.init(layout.traces.slice(heap), layout.traces_payload_capacity);
+    defer traces.deinit();
+    var metrics = try @import("metrics.zig").Store.init(layout.metrics.slice(heap), layout.metrics_payload_capacity);
+    defer metrics.deinit();
+}
+
+test "storage below 512 KiB is rejected" {
+    const args = [_][]const u8{ "monit", "--storage-memory", "511KiB" };
+    try std.testing.expectError(error.StorageBudgetTooSmall, Config.parse(&args));
+}
+
+test "each explicit signal store has a practical minimum" {
+    const args = [_][]const u8{ "monit", "--logs-memory", "385KiB", "--traces-memory", "64KiB", "--metrics-memory", "63KiB" };
+    try std.testing.expectError(error.SignalStorageBudgetTooSmall, Config.parse(&args));
 }
