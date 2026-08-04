@@ -198,14 +198,41 @@ async function openTrace(opener) {
   }
 }
 
+async function openResource(opener) {
+  const resourceId = opener.dataset.resourceId;
+  const slot = document.querySelector("#resource-modal-slot");
+  if (!slot || !/^(?:[1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$/.test(resourceId ?? "")) return;
+
+  try {
+    const response = await fetch(`/partials/resources/${encodeURIComponent(resourceId)}`, {
+      headers: { Accept: "text/html" },
+      cache: "no-store",
+    });
+    if (!response.ok) return;
+    slot.innerHTML = await response.text();
+    const dialog = slot.querySelector("#resource-dialog");
+    if (!dialog) return;
+    dialog.showModal();
+  } catch {
+    // Keep the originating trace page or dialog usable when loading fails.
+  }
+}
+
 document.addEventListener("click", (event) => {
   const target = event.target instanceof Element ? event.target : null;
   if (target?.closest("[data-status-open]")) openStatus();
+  const resourceOpener = target?.closest("[data-resource-open]");
+  if (resourceOpener) {
+    event.preventDefault();
+    openResource(resourceOpener);
+    return;
+  }
   const traceOpener = target?.closest("[data-trace-open]");
   if (traceOpener) openTrace(traceOpener);
 });
 
 document.addEventListener("keydown", (event) => {
+  if (event.target instanceof Element && event.target.closest("[data-resource-open]")) return;
   const target = event.target instanceof Element ? event.target.closest("[data-trace-open]") : null;
   if (target && (event.key === "Enter" || event.key === " ")) {
     event.preventDefault();

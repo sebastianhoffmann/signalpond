@@ -441,6 +441,7 @@ fn renderTraceItem(store: *const Store, registry: *const resources.Registry, par
             .kind => copyDecimal(view.descriptor.kind, state, output, length),
             .service_name => html.copyEscaped(resource.service_name, &state.source_index, output, length),
             .service_instance => html.copyEscaped(resource.service_instance, &state.source_index, output, length),
+            .resource_id => copyDecimal(view.descriptor.resource_id, state, output, length),
             .status => html.copyEscaped(statusName(view.descriptor.status), &state.source_index, output, length),
             .http_status => copyPageOptionalDecimal(view.descriptor.http_status, state, output, length),
             .http_method, .http_route, .db_system, .db_operation, .db_namespace, .db_query, .attribute_bags => true,
@@ -561,6 +562,7 @@ fn renderDetailSpan(store: *const Store, registry: *const resources.Registry, pa
             .kind => copyDetailDecimal(view.descriptor.kind, state, output, length),
             .service_name => html.copyEscaped(resource.service_name, &state.source_index, output, length),
             .service_instance => html.copyEscaped(resource.service_instance, &state.source_index, output, length),
+            .resource_id => copyDetailDecimal(view.descriptor.resource_id, state, output, length),
             .status => html.copyEscaped(statusName(view.descriptor.status), &state.source_index, output, length),
             .http_status => copyOptionalDecimal(view.descriptor.http_status, state, output, length),
             .http_method => html.copyEscaped(attributeValue(view.blob, .span_attribute, &.{ "http.request.method", "http.method" }), &state.source_index, output, length),
@@ -817,6 +819,7 @@ test "trace page renders preprocessed layout and item templates" {
     try std.testing.expect(std.mem.indexOf(u8, page, ">GET /x</td>") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, ">child</") == null);
     try std.testing.expect(std.mem.indexOf(u8, page, "ab000000000000000000000000000000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "data-resource-open") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "##") == null);
     try std.testing.expect(std.mem.endsWith(u8, page, "</html>\n"));
 }

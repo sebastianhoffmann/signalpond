@@ -30,6 +30,7 @@ const HtmlRenderState = union(enum) {
     logs: log_storage.RenderState,
     traces: trace_storage.RenderState,
     trace_detail: trace_storage.DetailRenderState,
+    resource_detail: resource_storage.RenderState,
     metrics: metric_storage.RenderState,
     status: status_partial.RenderState,
 };
@@ -325,6 +326,13 @@ pub const Server = struct {
                 return;
             };
             if (send_body) self.prepareTraceDetail(index, state, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+        } else if (parseResourceDetailTarget(head.target)) |resource_id| {
+            self.discardInput(index, head_len, 0);
+            if (!self.resources.contains(resource_id)) {
+                self.preparePlain(index, "404 Not Found", "resource not retained\n", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+                return;
+            }
+            if (send_body) self.prepareResourceDetail(index, resource_id, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
         } else if (std.mem.eql(u8, head.target, "/")) {
             self.discardInput(index, head_len, 0);
             self.prepareRedirect(index, "/traces", head.keep_alive);
@@ -608,6 +616,17 @@ pub const Server = struct {
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
+    fn prepareResourceDetail(self: *Server, index: usize, resource_id: u8, keep_alive: bool) void {
+        const output = self.outputBuffer(index);
+        var writer: std.Io.Writer = .fixed(output);
+        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
+        const conn = &self.connections[index];
+        conn.html_render_state = .{ .resource_detail = resource_storage.beginDetail(resource_id) };
+        conn.html_finished = false;
+        conn.asset_generation = self.assets.generation;
+        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
+    }
+
     fn prepareHtmlChunk(self: *Server, index: usize) void {
         const conn = &self.connections[index];
         if (conn.html_finished) {
@@ -640,6 +659,14 @@ pub const Server = struct {
             .trace_detail => {
                 const result = trace_storage.renderDetail(&self.traces_store, &self.resources, &self.assets, &conn.html_render_state.trace_detail, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("trace detail template rendering failed: {t}\n", .{err});
+                    return self.closeConnection(index);
+                };
+                length = result.length;
+                done = result.done;
+            },
+            .resource_detail => {
+                const result = resource_storage.renderDetail(&self.resources, &self.assets, &conn.html_render_state.resource_detail, output[payload_offset .. output.len - 2]) catch |err| {
+                    std.debug.print("resource detail template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
                 length = result.length;
@@ -964,6 +991,15 @@ fn parseTraceDetailTarget(target: []const u8) ?[16]u8 {
     return trace_id;
 }
 
+fn parseResourceDetailTarget(target: []const u8) ?u8 {
+    const prefix = "/partials/resources/";
+    if (!std.mem.startsWith(u8, target, prefix)) return null;
+    const raw = target[prefix.len..];
+    if (raw.len == 0 or raw.len > 3) return null;
+    const value = std.fmt.parseInt(u8, raw, 10) catch return null;
+    return if (value == 0) null else value;
+}
+
 fn hexNibble(byte: u8) ?u8 {
     return switch (byte) {
         '0'...'9' => byte - '0',
@@ -1007,6 +1043,14 @@ test "trace detail target requires one hexadecimal trace id" {
     try std.testing.expectEqual(@as(u8, 0x89), parsed[15]);
     try std.testing.expect(parseTraceDetailTarget("/partials/traces/not-a-trace") == null);
     try std.testing.expect(parseTraceDetailTarget("/partials/traces/0123456789abcdefABCDEF0123456789/more") == null);
+}
+
+test "resource detail target requires a nonzero byte id" {
+    try std.testing.expectEqual(@as(?u8, 1), parseResourceDetailTarget("/partials/resources/1"));
+    try std.testing.expectEqual(@as(?u8, 255), parseResourceDetailTarget("/partials/resources/255"));
+    try std.testing.expect(parseResourceDetailTarget("/partials/resources/0") == null);
+    try std.testing.expect(parseResourceDetailTarget("/partials/resources/256") == null);
+    try std.testing.expect(parseResourceDetailTarget("/partials/resources/1/more") == null);
 }
 
 test "bounded connection storage survives churn without growing" {

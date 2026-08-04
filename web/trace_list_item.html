@@ -2,8 +2,10 @@
   <td class="whitespace-nowrap px-4 py-3 text-slate-300"><time data-unix-nano="##START_TIMESTAMP##">##START_TIMESTAMP##</time></td>
   <td class="max-w-xl px-4 py-3 font-medium text-slate-100">##NAME##</td>
   <td class="whitespace-nowrap px-4 py-3">
-    <div class="text-slate-200">##SERVICE_NAME##</div>
-    <div class="text-xs text-slate-500">##SERVICE_INSTANCE##</div>
+    <button type="button" data-resource-open data-resource-id="##RESOURCE_ID##" class="group text-left">
+      <span class="block text-sky-300 group-hover:text-sky-200 group-hover:underline">##SERVICE_NAME##</span>
+      <span class="block text-xs text-slate-500">##SERVICE_INSTANCE##</span>
+    </button>
   </td>
   <td class="whitespace-nowrap px-4 py-3">
     <span data-span-status="##STATUS##" class="text-xs">##STATUS##</span>

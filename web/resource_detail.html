@@ -1,0 +1,24 @@
+<dialog id="resource-dialog" class="m-auto max-h-[85vh] w-[min(60rem,calc(100%-2rem))] overflow-auto rounded-xl border border-slate-700 bg-slate-900 p-0 text-slate-100 shadow-2xl backdrop:bg-black/70">
+  <header class="sticky top-0 z-10 flex items-start gap-4 border-b border-slate-700 bg-slate-900 px-5 py-4">
+    <div class="min-w-0">
+      <p class="text-xs font-semibold uppercase tracking-wide text-slate-500">Resource ##RESOURCE_ID##</p>
+      <h2 class="truncate text-lg font-semibold">##SERVICE_NAME##</h2>
+      <p class="truncate text-sm text-slate-400">##SERVICE_NAMESPACE##</p>
+    </div>
+    <form method="dialog" class="ml-auto"><button type="submit" class="rounded-md px-3 py-1.5 text-sm text-slate-300 hover:bg-slate-800 hover:text-white">Close</button></form>
+  </header>
+  <div class="p-5">
+    <dl class="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-2 text-sm">
+      <dt class="text-slate-500">Service</dt><dd class="break-all text-slate-200">##SERVICE_NAME##</dd>
+      <dt class="text-slate-500">Namespace</dt><dd class="break-all text-slate-200">##SERVICE_NAMESPACE##</dd>
+      <dt class="text-slate-500">Instance</dt><dd class="break-all font-mono text-slate-200">##SERVICE_INSTANCE##</dd>
+      <dt class="text-slate-500">Version</dt><dd class="break-all text-slate-200">##SERVICE_VERSION##</dd>
+    </dl>
+    <section class="mt-6">
+      <h3 class="text-sm font-semibold uppercase tracking-wide text-slate-400">Resource attributes</h3>
+      <div class="mt-2 divide-y divide-slate-800 rounded border border-slate-800">
+        ##ATTRIBUTE_BAG##
+      </div>
+    </section>
+  </div>
+</dialog>

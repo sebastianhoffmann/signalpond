@@ -26,6 +26,7 @@ pub const TraceItemPart = union(enum) {
     kind,
     service_name,
     service_instance,
+    resource_id,
     status,
     http_status,
     http_method,
@@ -43,6 +44,16 @@ pub const TraceItemPart = union(enum) {
 pub const TraceDetailPart = union(enum) {
     blob: []const u8,
     span_loop,
+};
+
+pub const ResourceDetailPart = union(enum) {
+    blob: []const u8,
+    resource_id,
+    service_namespace,
+    service_name,
+    service_instance,
+    service_version,
+    attribute_bag,
 };
 
 pub const LogsPart = union(enum) {
@@ -192,6 +203,7 @@ pub const Assets = struct {
     trace_item: Template(TraceItemPart) = .{},
     trace_detail: Template(TraceDetailPart) = .{},
     trace_detail_span: Template(TraceItemPart) = .{},
+    resource_detail: Template(ResourceDetailPart) = .{},
     logs: Template(LogsPart) = .{},
     log_item: Template(LogItemPart) = .{},
     metrics: Template(MetricsPart) = .{},
@@ -213,6 +225,7 @@ pub const Assets = struct {
             try result.ensureTraceItem();
             try result.ensureTraceDetail();
             try result.ensureTraceDetailSpan();
+            try result.ensureResourceDetail();
             try result.ensureLogs();
             try result.ensureLogItem();
             try result.ensureMetrics();
@@ -231,6 +244,7 @@ pub const Assets = struct {
         self.trace_item.release(self.allocator);
         self.trace_detail.release(self.allocator);
         self.trace_detail_span.release(self.allocator);
+        self.resource_detail.release(self.allocator);
         self.logs.release(self.allocator);
         self.log_item.release(self.allocator);
         self.metrics.release(self.allocator);
@@ -265,6 +279,7 @@ pub const Assets = struct {
                     self.trace_item.dirty = true;
                     self.trace_detail.dirty = true;
                     self.trace_detail_span.dirty = true;
+                    self.resource_detail.dirty = true;
                     self.logs.dirty = true;
                     self.log_item.dirty = true;
                     self.metrics.dirty = true;
@@ -364,6 +379,23 @@ pub const Assets = struct {
             return;
         };
         self.trace_detail_span.replace(self.allocator, source, parts);
+    }
+
+    pub fn ensureResourceDetail(self: *Assets) !void {
+        if (!self.resource_detail.dirty) return;
+        self.resource_detail.dirty = false;
+        const source = self.load("resource_detail.html", build_options.resource_detail_html) catch |err| {
+            if (self.resource_detail.parts.len == 0) return err;
+            reportReloadFailure("resource_detail.html", err);
+            return;
+        };
+        const parts = parseResourceDetail(self.allocator, source) catch |err| {
+            self.allocator.free(source);
+            if (self.resource_detail.parts.len == 0) return err;
+            reportReloadFailure("resource_detail.html", err);
+            return;
+        };
+        self.resource_detail.replace(self.allocator, source, parts);
     }
 
     pub fn ensureLogs(self: *Assets) !void {
@@ -500,6 +532,9 @@ pub const Assets = struct {
         } else if (std.mem.eql(u8, name, "trace_detail_span.html")) blk: {
             self.trace_detail_span.dirty = true;
             break :blk true;
+        } else if (std.mem.eql(u8, name, "resource_detail.html")) blk: {
+            self.resource_detail.dirty = true;
+            break :blk true;
         } else if (std.mem.eql(u8, name, "logs.html")) blk: {
             self.logs.dirty = true;
             break :blk true;
@@ -619,6 +654,7 @@ fn parseTraceItem(allocator: std.mem.Allocator, source: []const u8) ![]TraceItem
         .{ .name = "KIND", .part = .kind },
         .{ .name = "SERVICE_NAME", .part = .service_name },
         .{ .name = "SERVICE_INSTANCE", .part = .service_instance },
+        .{ .name = "RESOURCE_ID", .part = .resource_id },
         .{ .name = "STATUS", .part = .status },
         .{ .name = "HTTP_STATUS", .part = .http_status },
         .{ .name = "HTTP_METHOD", .part = .http_method },
@@ -631,6 +667,17 @@ fn parseTraceItem(allocator: std.mem.Allocator, source: []const u8) ![]TraceItem
         .{ .name = "TRACE_ID", .part = .trace_id },
         .{ .name = "SPAN_ID", .part = .span_id },
         .{ .name = "PARENT_SPAN_ID", .part = .parent_span_id },
+    });
+}
+
+fn parseResourceDetail(allocator: std.mem.Allocator, source: []const u8) ![]ResourceDetailPart {
+    return parseParts(ResourceDetailPart, allocator, source, &.{
+        .{ .name = "RESOURCE_ID", .part = .resource_id },
+        .{ .name = "SERVICE_NAMESPACE", .part = .service_namespace },
+        .{ .name = "SERVICE_NAME", .part = .service_name },
+        .{ .name = "SERVICE_INSTANCE", .part = .service_instance },
+        .{ .name = "SERVICE_VERSION", .part = .service_version },
+        .{ .name = "ATTRIBUTE_BAG", .part = .attribute_bag },
     });
 }
 
@@ -751,6 +798,7 @@ test "known inotify names dirty only their file and invalidate asset responses" 
     assets.trace_item.dirty = false;
     assets.trace_detail.dirty = false;
     assets.trace_detail_span.dirty = false;
+    assets.resource_detail.dirty = false;
     assets.logs.dirty = false;
     assets.log_item.dirty = false;
     assets.metrics.dirty = false;
@@ -772,21 +820,24 @@ test "known inotify names dirty only their file and invalidate asset responses" 
     assets.markDirty("trace_detail_span.html");
     try std.testing.expect(assets.trace_detail_span.dirty);
     try std.testing.expectEqual(generation +% 4, assets.generation);
+    assets.markDirty("resource_detail.html");
+    try std.testing.expect(assets.resource_detail.dirty);
+    try std.testing.expectEqual(generation +% 5, assets.generation);
     assets.markDirty("logs.html");
     try std.testing.expect(assets.logs.dirty);
-    try std.testing.expectEqual(generation +% 5, assets.generation);
+    try std.testing.expectEqual(generation +% 6, assets.generation);
     assets.markDirty("log_list_item.html");
     try std.testing.expect(assets.log_item.dirty);
-    try std.testing.expectEqual(generation +% 6, assets.generation);
+    try std.testing.expectEqual(generation +% 7, assets.generation);
     assets.markDirty("metrics.html");
     try std.testing.expect(assets.metrics.dirty);
-    try std.testing.expectEqual(generation +% 7, assets.generation);
+    try std.testing.expectEqual(generation +% 8, assets.generation);
     assets.markDirty("metric_list_item.html");
     try std.testing.expect(assets.metric_item.dirty);
-    try std.testing.expectEqual(generation +% 8, assets.generation);
+    try std.testing.expectEqual(generation +% 9, assets.generation);
     assets.markDirty("app.js");
     try std.testing.expect(assets.js.dirty);
-    try std.testing.expectEqual(generation +% 9, assets.generation);
+    try std.testing.expectEqual(generation +% 10, assets.generation);
     assets.markDirty("unrelated.txt");
-    try std.testing.expectEqual(generation +% 9, assets.generation);
+    try std.testing.expectEqual(generation +% 10, assets.generation);
 }
