@@ -43,7 +43,6 @@ pub fn main(init: std.process.Init) !void {
     try stderr.flush();
 
     try server.run();
-    std.debug.print("Monit: shutdown complete\n", .{});
 }
 
 fn printUsage(io: std.Io) void {
