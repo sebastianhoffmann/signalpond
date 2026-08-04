@@ -5,6 +5,7 @@ const logs = @import("logs.zig");
 const memory = @import("memory.zig");
 const metrics = @import("metrics.zig");
 const server_mod = @import("server.zig");
+const templates = @import("templates.zig");
 const traces = @import("traces.zig");
 
 pub fn main(init: std.process.Init) !void {
@@ -29,7 +30,7 @@ pub fn main(init: std.process.Init) !void {
     defer init.gpa.free(heap);
     @memset(heap, 0);
 
-    var server = try server_mod.Server.init(init.io, config, heap);
+    var server = try server_mod.Server.init(init.gpa, init.io, config, heap);
     defer server.deinit();
 
     var stderr_buffer: [1024]u8 = undefined;
@@ -71,6 +72,7 @@ test {
     _ = html;
     _ = memory;
     _ = server_mod;
+    _ = templates;
     _ = logs;
     _ = traces;
     _ = metrics;

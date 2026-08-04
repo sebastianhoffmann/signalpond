@@ -12,6 +12,18 @@ zig build test
 zig build run -- --storage-memory 256MiB --otlp-http 0.0.0.0:4318 --http 127.0.0.1:18888
 ```
 
+For UI development, install the locked Bun dependencies and run the combined
+Tailwind watcher and Zig server:
+
+```sh
+bun install
+bun run dev -- --storage-memory 2MiB
+```
+
+Debug builds load `web/*.html` and `web/app.css` on demand after inotify marks
+the individual file dirty. Release builds embed those files. Regenerate the
+tracked minified stylesheet with `bun run css:build` before a release build.
+
 `--storage-memory` controls retained telemetry only and defaults to a 3/8 logs,
 1/2 traces, and 1/8 metrics split. Alternatively, specify all three of
 `--logs-memory`, `--traces-memory`, and `--metrics-memory`. Operational memory

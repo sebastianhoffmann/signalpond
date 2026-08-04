@@ -82,7 +82,7 @@ pub const Layout = struct {
         per_client = try add(per_client, response_bytes_per_client);
         per_client = try add(per_client, pollfd_reservation);
         var serving_capacity = try add(pool_slack, try mul(limits.max_clients, per_client));
-        serving_capacity = try add(serving_capacity, 2 * pollfd_reservation);
+        serving_capacity = try add(serving_capacity, 3 * pollfd_reservation);
 
         const heap_storage_capacity = try add(try add(logs_metadata_capacity, traces_metadata_capacity), metrics_metadata_capacity);
         const operational_capacity = try add(try add(ingestion_capacity, serving_capacity), runtime_capacity);

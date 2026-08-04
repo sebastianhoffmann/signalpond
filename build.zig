@@ -7,6 +7,14 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption([]const u8, "version", "0.1.0-dev");
     options.addOption([]const u8, "index_html", @embedFile("web/index.html"));
+    options.addOption(bool, "development_assets", optimize == .Debug);
+    options.addOption([]const u8, "asset_directory", b.root.joinString(b.allocator, "web") catch @panic("OOM"));
+    options.addOption([]const u8, "layout_html", @embedFile("web/layout.html"));
+    options.addOption([]const u8, "traces_html", @embedFile("web/traces.html"));
+    options.addOption([]const u8, "trace_list_item_html", @embedFile("web/trace_list_item.html"));
+    options.addOption([]const u8, "status_html", @embedFile("web/status.html"));
+    options.addOption([]const u8, "app_css", @embedFile("web/app.css"));
+    options.addOption([]const u8, "app_js", @embedFile("web/app.js"));
 
     const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),

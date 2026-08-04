@@ -19,6 +19,42 @@ pub fn hexDigit(nibble: u8) u8 {
     return "0123456789abcdef"[nibble & 0x0f];
 }
 
+pub fn copyBytes(source: []const u8, source_index: *usize, output: []u8, length: *usize) bool {
+    const count = @min(source.len - source_index.*, output.len - length.*);
+    @memcpy(output[length.*..][0..count], source[source_index.*..][0..count]);
+    length.* += count;
+    source_index.* += count;
+    if (source_index.* != source.len) return false;
+    source_index.* = 0;
+    return true;
+}
+
+pub fn copyEscaped(source: []const u8, source_index: *usize, output: []u8, length: *usize) bool {
+    while (source_index.* < source.len) {
+        const escaped = escapedByte(source[source_index.*]);
+        const bytes = if (escaped.len == 0) source[source_index.*..][0..1] else escaped;
+        if (bytes.len > output.len - length.*) return false;
+        @memcpy(output[length.*..][0..bytes.len], bytes);
+        length.* += bytes.len;
+        source_index.* += 1;
+    }
+    source_index.* = 0;
+    return true;
+}
+
+pub fn copyHex(source: []const u8, source_index: *usize, output: []u8, length: *usize) bool {
+    while (source_index.* < source.len) {
+        if (output.len - length.* < 2) return false;
+        const byte = source[source_index.*];
+        output[length.*] = hexDigit(byte >> 4);
+        output[length.* + 1] = hexDigit(byte);
+        length.* += 2;
+        source_index.* += 1;
+    }
+    source_index.* = 0;
+    return true;
+}
+
 pub const resource_heading = "</pre><h3>resource protobuf</h3><pre>";
 pub const scope_heading = "</pre><h3>scope protobuf</h3><pre>";
 pub const item_heading = "</pre><h3>item protobuf</h3><pre>";

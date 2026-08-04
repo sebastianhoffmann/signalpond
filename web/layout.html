@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>##TITLE##</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body class="bg-slate-950 text-slate-100">
+  <header class="border-b border-slate-800 px-6 py-4">
+    <nav class="flex items-center gap-4">
+      <a href="/traces">Traces</a>
+      <a href="/logs">Logs</a>
+      <a href="/metrics">Metrics</a>
+      <div class="ml-auto">
+        <button type="button" data-status-open class="rounded-md border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm font-medium hover:border-slate-500">Status</button>
+        <div id="status-modal-slot"></div>
+      </div>
+    </nav>
+  </header>
+  <main class="p-6">##MAIN##</main>
+</body>
+</html>

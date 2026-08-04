@@ -7,6 +7,8 @@ const trace_storage = @import("traces.zig");
 const metric_storage = @import("metrics.zig");
 const otlp = @import("otlp.zig");
 const storage_types = @import("storage_types.zig");
+const status_partial = @import("status.zig");
+const templates = @import("templates.zig");
 const build_options = @import("build_options");
 
 const c = std.c;
@@ -20,13 +22,14 @@ var stop_requested = std.atomic.Value(bool).init(false);
 
 const ListenerKind = enum { ui, otlp };
 const State = enum { reading_head, reading_body, writing };
-const AfterWrite = enum { close, keep_alive, read_body, html_next };
+const AfterWrite = enum { close, keep_alive, read_body, html_next, css_next };
 
 const HtmlRenderState = union(enum) {
     none,
     logs: log_storage.RenderState,
     traces: trace_storage.RenderState,
     metrics: metric_storage.RenderState,
+    status: status_partial.RenderState,
 };
 
 const Connection = struct {
@@ -48,6 +51,8 @@ const Connection = struct {
     after_write: AfterWrite = .close,
     html_render_state: HtmlRenderState = .none,
     html_finished: bool = false,
+    css_offset: usize = 0,
+    asset_generation: ?u64 = null,
     last_activity_ms: i64 = 0,
 
     fn active(self: Connection) bool {
@@ -78,6 +83,7 @@ pub const Counters = struct {
 };
 
 pub const Server = struct {
+    allocator: std.mem.Allocator,
     io: std.Io,
     config: config_mod.Config,
     heap: []u8,
@@ -90,13 +96,14 @@ pub const Server = struct {
     logs_store: log_storage.Store,
     traces_store: trace_storage.Store,
     metrics_store: metric_storage.Store,
+    assets: templates.Assets,
     poll_fds: []posix.pollfd,
     ui_fd: c.fd_t,
     otlp_fd: c.fd_t,
     started: std.Io.Timestamp,
     counters: Counters = .{},
 
-    pub fn init(io: std.Io, config: config_mod.Config, heap: []u8) !Server {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, config: config_mod.Config, heap: []u8) !Server {
         var layout = try config.memoryLayout();
         if (heap.len != layout.total) return error.InvalidHeapSize;
 
@@ -106,7 +113,7 @@ pub const Server = struct {
         @memset(connections, .{});
         const input_buffers = try serving.alloc(u8, config.max_clients * config.max_header_bytes);
         const output_buffers = try serving.alloc(u8, config.max_clients * output_capacity);
-        const poll_fds = try serving.alloc(posix.pollfd, config.max_clients + 2);
+        const poll_fds = try serving.alloc(posix.pollfd, config.max_clients + 3);
         @memset(poll_fds, .{ .fd = -1, .events = 0, .revents = 0 });
         layout.serving.used = serving_fba.end_index;
         layout.serving.high_water = serving_fba.end_index;
@@ -127,6 +134,8 @@ pub const Server = struct {
         errdefer traces_store.deinit();
         var metrics_store = try metric_storage.Store.init(layout.metrics.slice(heap), layout.metrics_payload_capacity);
         errdefer metrics_store.deinit();
+        var assets = try templates.Assets.init(allocator, io);
+        errdefer assets.deinit();
 
         const ui_fd = try openListener(config.http);
         errdefer _ = c.close(ui_fd);
@@ -134,6 +143,7 @@ pub const Server = struct {
         errdefer _ = c.close(otlp_fd);
 
         return .{
+            .allocator = allocator,
             .io = io,
             .config = config,
             .heap = heap,
@@ -146,6 +156,7 @@ pub const Server = struct {
             .logs_store = logs_store,
             .traces_store = traces_store,
             .metrics_store = metrics_store,
+            .assets = assets,
             .poll_fds = poll_fds,
             .ui_fd = ui_fd,
             .otlp_fd = otlp_fd,
@@ -159,6 +170,7 @@ pub const Server = struct {
         }
         _ = c.close(self.ui_fd);
         _ = c.close(self.otlp_fd);
+        self.assets.deinit();
         self.logs_store.deinit();
         self.traces_store.deinit();
         self.metrics_store.deinit();
@@ -172,9 +184,10 @@ pub const Server = struct {
             _ = try posix.poll(self.poll_fds, 250);
             if ((self.poll_fds[0].revents & posix.POLL.IN) != 0) self.acceptReady(self.ui_fd, .ui);
             if ((self.poll_fds[1].revents & posix.POLL.IN) != 0) self.acceptReady(self.otlp_fd, .otlp);
+            if ((self.poll_fds[2].revents & posix.POLL.IN) != 0) self.assets.processInotify();
             for (self.connections, 0..) |conn, i| {
                 if (!conn.active()) continue;
-                const events = self.poll_fds[i + 2].revents;
+                const events = self.poll_fds[i + 3].revents;
                 if ((events & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
                     self.closeConnection(i);
                 } else if (conn.state == .writing and (events & posix.POLL.OUT) != 0) {
@@ -192,7 +205,8 @@ pub const Server = struct {
     fn preparePoll(self: *Server) void {
         self.poll_fds[0] = .{ .fd = self.ui_fd, .events = posix.POLL.IN, .revents = 0 };
         self.poll_fds[1] = .{ .fd = self.otlp_fd, .events = posix.POLL.IN, .revents = 0 };
-        for (self.connections, 0..) |conn, i| self.poll_fds[i + 2] = .{
+        self.poll_fds[2] = .{ .fd = self.assets.watcherFd(), .events = if (self.assets.watcherFd() < 0) 0 else posix.POLL.IN, .revents = 0 };
+        for (self.connections, 0..) |conn, i| self.poll_fds[i + 3] = .{
             .fd = conn.fd,
             .events = if (!conn.active()) 0 else if (conn.state == .writing) posix.POLL.OUT else posix.POLL.IN,
             .revents = 0,
@@ -296,6 +310,9 @@ pub const Server = struct {
         } else if (std.mem.eql(u8, head.target, "/api/v1/status")) {
             self.discardInput(index, head_len, 0);
             self.prepareStatus(index, send_body, head.keep_alive);
+        } else if (std.mem.eql(u8, head.target, "/partials/status")) {
+            self.discardInput(index, head_len, 0);
+            if (send_body) self.prepareStatusPartial(index, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
         } else if (std.mem.eql(u8, head.target, "/")) {
             self.discardInput(index, head_len, 0);
             self.prepareRedirect(index, "/traces", head.keep_alive);
@@ -308,6 +325,19 @@ pub const Server = struct {
         } else if (std.mem.eql(u8, head.target, "/metrics")) {
             self.discardInput(index, head_len, 0);
             if (send_body) self.prepareHtmlPage(index, .metrics, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+        } else if (std.mem.eql(u8, head.target, "/app.css")) {
+            self.discardInput(index, head_len, 0);
+            if (send_body) {
+                self.prepareCss(index, head.keep_alive);
+            } else {
+                const css = self.assets.ensureCss() catch return self.preparePlain(index, "500 Internal Server Error", "", false, .close);
+                self.prepareResponse(index, "200 OK", "text/css; charset=utf-8", css, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+            }
+        } else if (std.mem.eql(u8, head.target, "/app.js")) {
+            self.discardInput(index, head_len, 0);
+            const js = self.assets.ensureJs() catch return self.preparePlain(index, "500 Internal Server Error", "", false, .close);
+            self.prepareResponse(index, "200 OK", "text/javascript; charset=utf-8", js, send_body, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+            self.connections[index].asset_generation = self.assets.generation;
         } else if (std.mem.eql(u8, head.target, "/index.html")) {
             self.discardInput(index, head_len, 0);
             self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", index_html, send_body, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
@@ -421,6 +451,9 @@ pub const Server = struct {
 
     fn writeConnection(self: *Server, index: usize) void {
         const conn = &self.connections[index];
+        if (conn.asset_generation) |generation| {
+            if (generation != self.assets.generation) return self.closeConnection(index);
+        }
         const output = self.outputBuffer(index);
         if (conn.output_head_sent < conn.output_head_len) {
             const bytes = output[conn.output_head_sent..conn.output_head_len];
@@ -453,6 +486,7 @@ pub const Server = struct {
             .read_body => conn.state = .reading_body,
             .keep_alive => self.resetForNextRequest(index),
             .html_next => self.prepareHtmlChunk(index),
+            .css_next => self.prepareCssChunk(index),
         }
     }
 
@@ -466,6 +500,8 @@ pub const Server = struct {
         conn.keep_alive = false;
         conn.html_render_state = .none;
         conn.html_finished = false;
+        conn.css_offset = 0;
+        conn.asset_generation = null;
         if (conn.input_len != 0) self.scanHead(index);
     }
 
@@ -534,6 +570,18 @@ pub const Server = struct {
             .metrics => .{ .metrics = metric_storage.beginPage(&self.metrics_store) },
         };
         conn.html_finished = false;
+        conn.asset_generation = if (signal == .traces) self.assets.generation else null;
+        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
+    }
+
+    fn prepareStatusPartial(self: *Server, index: usize, keep_alive: bool) void {
+        const output = self.outputBuffer(index);
+        var writer: std.Io.Writer = .fixed(output);
+        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
+        const conn = &self.connections[index];
+        conn.html_render_state = .{ .status = .{} };
+        conn.html_finished = false;
+        conn.asset_generation = self.assets.generation;
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
@@ -556,12 +604,23 @@ pub const Server = struct {
                 done = result.done;
             },
             .traces => {
-                const result = trace_storage.renderPage(&self.traces_store, &conn.html_render_state.traces, output[payload_offset .. output.len - 2]) catch return self.closeConnection(index);
+                const result = trace_storage.renderPage(&self.traces_store, &self.assets, &conn.html_render_state.traces, output[payload_offset .. output.len - 2]) catch |err| {
+                    std.debug.print("template rendering failed: {t}\n", .{err});
+                    return self.closeConnection(index);
+                };
                 length = result.length;
                 done = result.done;
             },
             .metrics => {
                 const result = metric_storage.renderPage(&self.metrics_store, &conn.html_render_state.metrics, output[payload_offset .. output.len - 2]) catch return self.closeConnection(index);
+                length = result.length;
+                done = result.done;
+            },
+            .status => {
+                const result = status_partial.render(&self.assets, self.statusValues(), &conn.html_render_state.status, output[payload_offset .. output.len - 2]) catch |err| {
+                    std.debug.print("status template rendering failed: {t}\n", .{err});
+                    return self.closeConnection(index);
+                };
                 length = result.length;
                 done = result.done;
             },
@@ -579,6 +638,42 @@ pub const Server = struct {
         @memcpy(output[head.len + length ..][0..2], "\r\n");
         conn.html_finished = done;
         self.prepareRaw(index, output[0 .. head.len + length + 2], &.{}, .html_next);
+    }
+
+    fn prepareCss(self: *Server, index: usize, keep_alive: bool) void {
+        const output = self.outputBuffer(index);
+        var writer: std.Io.Writer = .fixed(output);
+        writeChunkedResponseHead(&writer, "200 OK", "text/css; charset=utf-8", keep_alive) catch return self.closeConnection(index);
+        const conn = &self.connections[index];
+        conn.css_offset = 0;
+        conn.asset_generation = self.assets.generation;
+        self.prepareRaw(index, writer.buffered(), &.{}, .css_next);
+    }
+
+    fn prepareCssChunk(self: *Server, index: usize) void {
+        const conn = &self.connections[index];
+        const css = self.assets.ensureCss() catch |err| {
+            std.debug.print("CSS reload failed: {t}\n", .{err});
+            return self.closeConnection(index);
+        };
+        if (conn.css_offset >= css.len) {
+            conn.asset_generation = null;
+            self.prepareRaw(index, "0\r\n\r\n", &.{}, if (conn.keep_alive) .keep_alive else .close);
+            return;
+        }
+        const output = self.outputBuffer(index);
+        const payload_offset = 8;
+        const length = @min(css.len - conn.css_offset, output.len - payload_offset - 2);
+        @memcpy(output[payload_offset..][0..length], css[conn.css_offset..][0..length]);
+        conn.css_offset += length;
+        var chunk_head_buffer: [8]u8 = undefined;
+        var chunk_head_writer: std.Io.Writer = .fixed(&chunk_head_buffer);
+        chunk_head_writer.print("{x}\r\n", .{length}) catch return self.closeConnection(index);
+        const head = chunk_head_writer.buffered();
+        std.mem.copyForwards(u8, output[head.len..][0..length], output[payload_offset..][0..length]);
+        @memcpy(output[0..head.len], head);
+        @memcpy(output[head.len + length ..][0..2], "\r\n");
+        self.prepareRaw(index, output[0 .. head.len + length + 2], &.{}, .css_next);
     }
 
     fn prepareRaw(self: *Server, index: usize, head: []const u8, body: []const u8, after: AfterWrite) void {
@@ -642,6 +737,58 @@ pub const Server = struct {
 
     fn nowMs(self: *Server) i64 {
         return std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+    }
+
+    fn statusValues(self: *Server) status_partial.Values {
+        const uptime = self.started.durationTo(.now(self.io, .awake)).toMilliseconds();
+        return .{
+            .build_version = build_options.version,
+            .zig_version = @import("builtin").zig_version_string,
+            .uptime_ms = @intCast(@max(0, uptime)),
+            .total_memory_bytes = self.layout.totalMemoryCapacity(),
+            .log_payload_used = self.logs_store.payloadUsed(),
+            .log_payload_capacity = self.logs_store.payloadCapacity(),
+            .retained_logs = self.logs_store.count,
+            .log_descriptor_capacity = self.logs_store.descriptorCapacity(),
+            .log_oldest_sequence = self.logs_store.oldestSequence(),
+            .log_newest_sequence = self.logs_store.newestSequence(),
+            .log_evictions = self.logs_store.evictions,
+            .trace_payload_used = self.traces_store.payloadUsed(),
+            .trace_payload_capacity = self.traces_store.payloadCapacity(),
+            .retained_spans = self.traces_store.count,
+            .trace_descriptor_capacity = self.traces_store.descriptorCapacity(),
+            .trace_oldest_sequence = self.traces_store.oldestSequence(),
+            .trace_newest_sequence = self.traces_store.newestSequence(),
+            .trace_evictions = self.traces_store.evictions,
+            .metric_payload_used = self.metrics_store.payloadUsed(),
+            .metric_payload_capacity = self.metrics_store.payloadCapacity(),
+            .retained_metric_points = self.metrics_store.count,
+            .metric_point_capacity = self.metrics_store.pointCapacity(),
+            .retained_metric_series = self.metrics_store.series_count,
+            .metric_series_capacity = self.metrics_store.seriesCapacity(),
+            .metric_oldest_sequence = self.metrics_store.oldestSequence(),
+            .metric_newest_sequence = self.metrics_store.newestSequence(),
+            .metric_evictions = self.metrics_store.evictions,
+            .ingestion_used = self.layout.ingestion.used,
+            .ingestion_capacity = self.layout.ingestion.capacity,
+            .ingestion_slots = self.layout.ingestion_slots,
+            .serving_used = self.layout.serving.used,
+            .serving_capacity = self.layout.serving.capacity,
+            .serving_high_water = self.layout.serving.high_water,
+            .runtime_used = self.layout.runtime.used,
+            .runtime_capacity = self.layout.runtime.capacity,
+            .active_connections = self.counters.active_connections,
+            .connection_capacity = self.connections.len,
+            .accepted_connections = self.counters.accepted_connections,
+            .accepted_logs = self.counters.accepted_logs,
+            .accepted_spans = self.counters.accepted_spans,
+            .accepted_metric_points = self.counters.accepted_metric_points,
+            .rejected_logs = self.counters.rejected_logs,
+            .rejected_spans = self.counters.rejected_spans,
+            .rejected_metric_points = self.counters.rejected_metric_points,
+            .rejected_connections = self.counters.rejected_connections,
+            .rejected_requests = self.counters.bad_requests,
+        };
     }
 };
 
