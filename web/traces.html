@@ -1,7 +1,21 @@
 <section>
   <h1 class="text-2xl font-semibold">Traces</h1>
-  <p class="mt-2 text-slate-400">Retained spans, newest first.</p>
-  <div class="mt-6 space-y-4">
-    ##TRACE_LOOP##
+  <p class="mt-2 text-slate-400">Retained root spans, newest first.</p>
+  <div class="mt-6 overflow-x-auto rounded-lg border border-slate-800">
+    <table class="w-full border-collapse text-left text-sm">
+      <thead class="bg-slate-900 text-xs uppercase tracking-wide text-slate-400">
+        <tr>
+          <th class="px-4 py-3 font-medium">Start</th>
+          <th class="px-4 py-3 font-medium">Name</th>
+          <th class="px-4 py-3 font-medium">Service</th>
+          <th class="px-4 py-3 font-medium">Result</th>
+          <th class="px-4 py-3 text-right font-medium">Duration</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-slate-800">
+        ##TRACE_LOOP##
+      </tbody>
+    </table>
   </div>
 </section>
+<div id="trace-modal-slot"></div>

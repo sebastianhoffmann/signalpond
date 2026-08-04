@@ -1,0 +1,22 @@
+<dialog id="trace-dialog" class="m-auto max-h-[90vh] w-[min(90rem,calc(100%-2rem))] overflow-auto rounded-xl border border-slate-700 bg-slate-900 p-0 text-slate-100 shadow-2xl backdrop:bg-black/70">
+  <div class="sticky top-0 z-20 flex items-center border-b border-slate-700 bg-slate-900 px-6 py-4">
+    <div>
+      <h2 class="text-xl font-semibold">Trace details</h2>
+      <p class="text-sm text-slate-400">Span timing is relative to the complete retained trace.</p>
+    </div>
+    <form method="dialog" class="ml-auto"><button type="submit" class="rounded-md px-3 py-1.5 text-sm text-slate-300 hover:bg-slate-800 hover:text-white">Close</button></form>
+  </div>
+  <div class="p-6">
+    <div class="mb-2 grid grid-cols-[minmax(16rem,2fr)_minmax(8rem,1fr)_7rem_minmax(18rem,3fr)] gap-4 px-3 text-xs uppercase tracking-wide text-slate-500">
+      <div>Span</div><div>Service</div><div class="text-right">Duration</div><div>Waterfall</div>
+    </div>
+    <div data-trace-roots class="space-y-1">
+      ##SPAN_LOOP##
+    </div>
+    <section data-trace-unattached class="mt-8" hidden>
+      <h3 class="font-semibold text-amber-300">Incomplete or unattached spans</h3>
+      <p class="mt-1 text-sm text-slate-400">Their parent span is not retained, or the retained parentage is malformed.</p>
+      <div data-trace-unattached-spans class="mt-3 space-y-1"></div>
+    </section>
+  </div>
+</dialog>

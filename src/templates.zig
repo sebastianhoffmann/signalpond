@@ -22,13 +22,27 @@ pub const TraceItemPart = union(enum) {
     name,
     start_timestamp,
     end_timestamp,
+    duration_ms,
     kind,
+    service_name,
+    service_instance,
+    status,
+    http_status,
+    http_method,
+    http_route,
+    db_system,
+    db_operation,
+    db_namespace,
+    db_query,
+    attribute_bags,
     trace_id,
     span_id,
     parent_span_id,
-    resource_hex,
-    scope_hex,
-    span_hex,
+};
+
+pub const TraceDetailPart = union(enum) {
+    blob: []const u8,
+    span_loop,
 };
 
 pub const LogsPart = union(enum) {
@@ -176,6 +190,8 @@ pub const Assets = struct {
     layout: Template(LayoutPart) = .{},
     traces: Template(TracesPart) = .{},
     trace_item: Template(TraceItemPart) = .{},
+    trace_detail: Template(TraceDetailPart) = .{},
+    trace_detail_span: Template(TraceItemPart) = .{},
     logs: Template(LogsPart) = .{},
     log_item: Template(LogItemPart) = .{},
     metrics: Template(MetricsPart) = .{},
@@ -195,6 +211,8 @@ pub const Assets = struct {
             try result.ensureLayout();
             try result.ensureTraces();
             try result.ensureTraceItem();
+            try result.ensureTraceDetail();
+            try result.ensureTraceDetailSpan();
             try result.ensureLogs();
             try result.ensureLogItem();
             try result.ensureMetrics();
@@ -211,6 +229,8 @@ pub const Assets = struct {
         self.layout.release(self.allocator);
         self.traces.release(self.allocator);
         self.trace_item.release(self.allocator);
+        self.trace_detail.release(self.allocator);
+        self.trace_detail_span.release(self.allocator);
         self.logs.release(self.allocator);
         self.log_item.release(self.allocator);
         self.metrics.release(self.allocator);
@@ -243,6 +263,8 @@ pub const Assets = struct {
                     self.layout.dirty = true;
                     self.traces.dirty = true;
                     self.trace_item.dirty = true;
+                    self.trace_detail.dirty = true;
+                    self.trace_detail_span.dirty = true;
                     self.logs.dirty = true;
                     self.log_item.dirty = true;
                     self.metrics.dirty = true;
@@ -308,6 +330,40 @@ pub const Assets = struct {
             return;
         };
         self.trace_item.replace(self.allocator, source, parts);
+    }
+
+    pub fn ensureTraceDetail(self: *Assets) !void {
+        if (!self.trace_detail.dirty) return;
+        self.trace_detail.dirty = false;
+        const source = self.load("trace_detail.html", build_options.trace_detail_html) catch |err| {
+            if (self.trace_detail.parts.len == 0) return err;
+            reportReloadFailure("trace_detail.html", err);
+            return;
+        };
+        const parts = parseTraceDetail(self.allocator, source) catch |err| {
+            self.allocator.free(source);
+            if (self.trace_detail.parts.len == 0) return err;
+            reportReloadFailure("trace_detail.html", err);
+            return;
+        };
+        self.trace_detail.replace(self.allocator, source, parts);
+    }
+
+    pub fn ensureTraceDetailSpan(self: *Assets) !void {
+        if (!self.trace_detail_span.dirty) return;
+        self.trace_detail_span.dirty = false;
+        const source = self.load("trace_detail_span.html", build_options.trace_detail_span_html) catch |err| {
+            if (self.trace_detail_span.parts.len == 0) return err;
+            reportReloadFailure("trace_detail_span.html", err);
+            return;
+        };
+        const parts = parseTraceItem(self.allocator, source) catch |err| {
+            self.allocator.free(source);
+            if (self.trace_detail_span.parts.len == 0) return err;
+            reportReloadFailure("trace_detail_span.html", err);
+            return;
+        };
+        self.trace_detail_span.replace(self.allocator, source, parts);
     }
 
     pub fn ensureLogs(self: *Assets) !void {
@@ -438,6 +494,12 @@ pub const Assets = struct {
         } else if (std.mem.eql(u8, name, "trace_list_item.html")) blk: {
             self.trace_item.dirty = true;
             break :blk true;
+        } else if (std.mem.eql(u8, name, "trace_detail.html")) blk: {
+            self.trace_detail.dirty = true;
+            break :blk true;
+        } else if (std.mem.eql(u8, name, "trace_detail_span.html")) blk: {
+            self.trace_detail_span.dirty = true;
+            break :blk true;
         } else if (std.mem.eql(u8, name, "logs.html")) blk: {
             self.logs.dirty = true;
             break :blk true;
@@ -533,19 +595,42 @@ fn parseTraces(allocator: std.mem.Allocator, source: []const u8) ![]TracesPart {
     return parts;
 }
 
+fn parseTraceDetail(allocator: std.mem.Allocator, source: []const u8) ![]TraceDetailPart {
+    const parts = try parseParts(TraceDetailPart, allocator, source, &.{
+        .{ .name = "SPAN_LOOP", .part = .span_loop },
+    });
+    errdefer allocator.free(parts);
+    var loop_count: usize = 0;
+    for (parts) |part| switch (part) {
+        .span_loop => loop_count += 1,
+        else => {},
+    };
+    if (loop_count != 1) return error.ExpectedOneSpanLoopPlaceholder;
+    return parts;
+}
+
 fn parseTraceItem(allocator: std.mem.Allocator, source: []const u8) ![]TraceItemPart {
     return parseParts(TraceItemPart, allocator, source, &.{
         .{ .name = "SEQUENCE", .part = .sequence },
         .{ .name = "NAME", .part = .name },
         .{ .name = "START_TIMESTAMP", .part = .start_timestamp },
         .{ .name = "END_TIMESTAMP", .part = .end_timestamp },
+        .{ .name = "DURATION_MS", .part = .duration_ms },
         .{ .name = "KIND", .part = .kind },
+        .{ .name = "SERVICE_NAME", .part = .service_name },
+        .{ .name = "SERVICE_INSTANCE", .part = .service_instance },
+        .{ .name = "STATUS", .part = .status },
+        .{ .name = "HTTP_STATUS", .part = .http_status },
+        .{ .name = "HTTP_METHOD", .part = .http_method },
+        .{ .name = "HTTP_ROUTE", .part = .http_route },
+        .{ .name = "DB_SYSTEM", .part = .db_system },
+        .{ .name = "DB_OPERATION", .part = .db_operation },
+        .{ .name = "DB_NAMESPACE", .part = .db_namespace },
+        .{ .name = "DB_QUERY", .part = .db_query },
+        .{ .name = "ATTRIBUTE_BAGS", .part = .attribute_bags },
         .{ .name = "TRACE_ID", .part = .trace_id },
         .{ .name = "SPAN_ID", .part = .span_id },
         .{ .name = "PARENT_SPAN_ID", .part = .parent_span_id },
-        .{ .name = "RESOURCE_HEX", .part = .resource_hex },
-        .{ .name = "SCOPE_HEX", .part = .scope_hex },
-        .{ .name = "SPAN_HEX", .part = .span_hex },
     });
 }
 
@@ -664,6 +749,8 @@ test "known inotify names dirty only their file and invalidate asset responses" 
     assets.layout.dirty = false;
     assets.traces.dirty = false;
     assets.trace_item.dirty = false;
+    assets.trace_detail.dirty = false;
+    assets.trace_detail_span.dirty = false;
     assets.logs.dirty = false;
     assets.log_item.dirty = false;
     assets.metrics.dirty = false;
@@ -679,21 +766,27 @@ test "known inotify names dirty only their file and invalidate asset responses" 
     assets.markDirty("status.html");
     try std.testing.expect(assets.status.dirty);
     try std.testing.expectEqual(generation +% 2, assets.generation);
+    assets.markDirty("trace_detail.html");
+    try std.testing.expect(assets.trace_detail.dirty);
+    try std.testing.expectEqual(generation +% 3, assets.generation);
+    assets.markDirty("trace_detail_span.html");
+    try std.testing.expect(assets.trace_detail_span.dirty);
+    try std.testing.expectEqual(generation +% 4, assets.generation);
     assets.markDirty("logs.html");
     try std.testing.expect(assets.logs.dirty);
-    try std.testing.expectEqual(generation +% 3, assets.generation);
+    try std.testing.expectEqual(generation +% 5, assets.generation);
     assets.markDirty("log_list_item.html");
     try std.testing.expect(assets.log_item.dirty);
-    try std.testing.expectEqual(generation +% 4, assets.generation);
+    try std.testing.expectEqual(generation +% 6, assets.generation);
     assets.markDirty("metrics.html");
     try std.testing.expect(assets.metrics.dirty);
-    try std.testing.expectEqual(generation +% 5, assets.generation);
+    try std.testing.expectEqual(generation +% 7, assets.generation);
     assets.markDirty("metric_list_item.html");
     try std.testing.expect(assets.metric_item.dirty);
-    try std.testing.expectEqual(generation +% 6, assets.generation);
+    try std.testing.expectEqual(generation +% 8, assets.generation);
     assets.markDirty("app.js");
     try std.testing.expect(assets.js.dirty);
-    try std.testing.expectEqual(generation +% 7, assets.generation);
+    try std.testing.expectEqual(generation +% 9, assets.generation);
     assets.markDirty("unrelated.txt");
-    try std.testing.expectEqual(generation +% 7, assets.generation);
+    try std.testing.expectEqual(generation +% 9, assets.generation);
 }

@@ -1,15 +1,13 @@
-<article class="rounded border border-slate-800 p-4" data-sequence="##SEQUENCE##">
-  <h2 class="font-medium">##NAME##</h2>
-  <dl>
-    <dt>sequence</dt><dd>##SEQUENCE##</dd>
-    <dt>start_unix_nano</dt><dd>##START_TIMESTAMP##</dd>
-    <dt>end_unix_nano</dt><dd>##END_TIMESTAMP##</dd>
-    <dt>kind</dt><dd>##KIND##</dd>
-    <dt>trace_id</dt><dd><code>##TRACE_ID##</code></dd>
-    <dt>span_id</dt><dd><code>##SPAN_ID##</code></dd>
-    <dt>parent_span_id</dt><dd><code>##PARENT_SPAN_ID##</code></dd>
-  </dl>
-  <h3>resource protobuf</h3><pre>##RESOURCE_HEX##</pre>
-  <h3>scope protobuf</h3><pre>##SCOPE_HEX##</pre>
-  <h3>span protobuf</h3><pre>##SPAN_HEX##</pre>
-</article>
+<tr tabindex="0" role="button" data-trace-open data-trace-id="##TRACE_ID##" class="cursor-pointer bg-slate-950 outline-none hover:bg-slate-900 focus:bg-slate-900 focus:ring-2 focus:ring-inset focus:ring-sky-500">
+  <td class="whitespace-nowrap px-4 py-3 text-slate-300"><time data-unix-nano="##START_TIMESTAMP##">##START_TIMESTAMP##</time></td>
+  <td class="max-w-xl px-4 py-3 font-medium text-slate-100">##NAME##</td>
+  <td class="whitespace-nowrap px-4 py-3">
+    <div class="text-slate-200">##SERVICE_NAME##</div>
+    <div class="text-xs text-slate-500">##SERVICE_INSTANCE##</div>
+  </td>
+  <td class="whitespace-nowrap px-4 py-3">
+    <span data-span-status="##STATUS##" class="text-xs">##STATUS##</span>
+    <span data-http-status="##HTTP_STATUS##" class="ml-2 font-mono text-xs">##HTTP_STATUS##</span>
+  </td>
+  <td class="whitespace-nowrap px-4 py-3 text-right font-mono text-slate-300">##DURATION_MS## ms</td>
+</tr>

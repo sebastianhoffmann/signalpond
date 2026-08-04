@@ -28,6 +28,7 @@ const HtmlRenderState = union(enum) {
     none,
     logs: log_storage.RenderState,
     traces: trace_storage.RenderState,
+    trace_detail: trace_storage.DetailRenderState,
     metrics: metric_storage.RenderState,
     status: status_partial.RenderState,
 };
@@ -313,6 +314,13 @@ pub const Server = struct {
         } else if (std.mem.eql(u8, head.target, "/partials/status")) {
             self.discardInput(index, head_len, 0);
             if (send_body) self.prepareStatusPartial(index, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+        } else if (parseTraceDetailTarget(head.target)) |trace_id| {
+            self.discardInput(index, head_len, 0);
+            const state = trace_storage.beginDetail(&self.traces_store, trace_id) orelse {
+                self.preparePlain(index, "404 Not Found", "trace not retained\n", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+                return;
+            };
+            if (send_body) self.prepareTraceDetail(index, state, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
         } else if (std.mem.eql(u8, head.target, "/")) {
             self.discardInput(index, head_len, 0);
             self.prepareRedirect(index, "/traces", head.keep_alive);
@@ -585,6 +593,17 @@ pub const Server = struct {
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
+    fn prepareTraceDetail(self: *Server, index: usize, state: trace_storage.DetailRenderState, keep_alive: bool) void {
+        const output = self.outputBuffer(index);
+        var writer: std.Io.Writer = .fixed(output);
+        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
+        const conn = &self.connections[index];
+        conn.html_render_state = .{ .trace_detail = state };
+        conn.html_finished = false;
+        conn.asset_generation = self.assets.generation;
+        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
+    }
+
     fn prepareHtmlChunk(self: *Server, index: usize) void {
         const conn = &self.connections[index];
         if (conn.html_finished) {
@@ -609,6 +628,14 @@ pub const Server = struct {
             .traces => {
                 const result = trace_storage.renderPage(&self.traces_store, &self.assets, &conn.html_render_state.traces, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("template rendering failed: {t}\n", .{err});
+                    return self.closeConnection(index);
+                };
+                length = result.length;
+                done = result.done;
+            },
+            .trace_detail => {
+                const result = trace_storage.renderDetail(&self.traces_store, &self.assets, &conn.html_render_state.trace_detail, output[payload_offset .. output.len - 2]) catch |err| {
+                    std.debug.print("trace detail template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
                 length = result.length;
@@ -904,6 +931,27 @@ fn rpcCode(status: []const u8) u32 {
     return 3; // INVALID_ARGUMENT
 }
 
+fn parseTraceDetailTarget(target: []const u8) ?[16]u8 {
+    const prefix = "/partials/traces/";
+    if (!std.mem.startsWith(u8, target, prefix) or target.len != prefix.len + 32) return null;
+    var trace_id: [16]u8 = undefined;
+    for (&trace_id, 0..) |*byte, index| {
+        const high = hexNibble(target[prefix.len + index * 2]) orelse return null;
+        const low = hexNibble(target[prefix.len + index * 2 + 1]) orelse return null;
+        byte.* = high << 4 | low;
+    }
+    return trace_id;
+}
+
+fn hexNibble(byte: u8) ?u8 {
+    return switch (byte) {
+        '0'...'9' => byte - '0',
+        'a'...'f' => byte - 'a' + 10,
+        'A'...'F' => byte - 'A' + 10,
+        else => null,
+    };
+}
+
 fn openListener(address: config_mod.Listener) !c.fd_t {
     const fd = c.socket(c.AF.INET, c.SOCK.STREAM | c.SOCK.CLOEXEC | c.SOCK.NONBLOCK, 0);
     if (fd < 0) return error.SocketCreateFailed;
@@ -931,6 +979,14 @@ fn installSignalHandlers() void {
 }
 
 const response503 = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+test "trace detail target requires one hexadecimal trace id" {
+    const parsed = parseTraceDetailTarget("/partials/traces/0123456789abcdefABCDEF0123456789").?;
+    try std.testing.expectEqual(@as(u8, 0x01), parsed[0]);
+    try std.testing.expectEqual(@as(u8, 0x89), parsed[15]);
+    try std.testing.expect(parseTraceDetailTarget("/partials/traces/not-a-trace") == null);
+    try std.testing.expect(parseTraceDetailTarget("/partials/traces/0123456789abcdefABCDEF0123456789/more") == null);
+}
 
 test "bounded connection storage survives churn without growing" {
     var region: [32 * 1024]u8 = undefined;

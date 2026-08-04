@@ -44,7 +44,174 @@ async function openStatus() {
   }
 }
 
+function arrangeTraceTree(dialog) {
+  const rootContainer = dialog.querySelector("[data-trace-roots]");
+  const unattachedSection = dialog.querySelector("[data-trace-unattached]");
+  const unattachedContainer = dialog.querySelector("[data-trace-unattached-spans]");
+  if (!rootContainer || !unattachedSection || !unattachedContainer) return;
+
+  const spans = [...rootContainer.querySelectorAll("[data-trace-span]")];
+  const byId = new Map();
+  for (const span of spans) {
+    if (!byId.has(span.dataset.spanId)) byId.set(span.dataset.spanId, span);
+  }
+
+  const children = new Map();
+  const roots = [];
+  const unattached = [];
+  for (const span of spans) {
+    const parentId = span.dataset.parentSpanId ?? "";
+    if (/^0+$/.test(parentId)) {
+      roots.push(span);
+    } else if (byId.has(parentId)) {
+      const siblings = children.get(parentId) ?? [];
+      siblings.push(span);
+      children.set(parentId, siblings);
+    } else {
+      unattached.push(span);
+    }
+  }
+
+  const byStartTime = (left, right) => {
+    const a = BigInt(left.dataset.start || "0");
+    const b = BigInt(right.dataset.start || "0");
+    return a < b ? -1 : a > b ? 1 : 0;
+  };
+  roots.sort(byStartTime);
+  unattached.sort(byStartTime);
+  for (const siblings of children.values()) siblings.sort(byStartTime);
+
+  const starts = spans.map((span) => BigInt(span.dataset.start || "0"));
+  const ends = spans.map((span) => BigInt(span.dataset.end || span.dataset.start || "0"));
+  const traceStart = starts.reduce((lowest, value) => value < lowest ? value : lowest, starts[0] ?? 0n);
+  const traceEnd = ends.reduce((highest, value) => value > highest ? value : highest, ends[0] ?? traceStart);
+  const traceDuration = traceEnd > traceStart ? traceEnd - traceStart : 1n;
+  for (const span of spans) {
+    const start = BigInt(span.dataset.start || "0");
+    const rawEnd = BigInt(span.dataset.end || span.dataset.start || "0");
+    const end = rawEnd > start ? rawEnd : start;
+    const left = Number((start - traceStart) * 10_000n / traceDuration) / 100;
+    const width = Math.max(0.15, Number((end - start) * 10_000n / traceDuration) / 100);
+    const bar = span.querySelector("[data-waterfall-bar]");
+    if (bar) {
+      bar.style.left = `${Math.max(0, left)}%`;
+      bar.style.width = `${Math.min(100 - Math.max(0, left), width)}%`;
+    }
+  }
+
+  rootContainer.replaceChildren();
+  unattachedContainer.replaceChildren();
+  const placed = new Set();
+  const place = (span, container, depth) => {
+    if (placed.has(span)) return;
+    placed.add(span);
+    span.style.setProperty("--span-depth", String(depth));
+    container.append(span);
+    for (const child of children.get(span.dataset.spanId) ?? []) place(child, container, depth + 1);
+  };
+  for (const root of roots) place(root, rootContainer, 0);
+  for (const span of unattached) place(span, unattachedContainer, 0);
+  for (const span of spans) {
+    if (!placed.has(span)) place(span, unattachedContainer, 0);
+  }
+  unattachedSection.hidden = unattachedContainer.childElementCount === 0;
+}
+
+function formatTimestamp(element) {
+  try {
+    const nanoseconds = BigInt(element.dataset.unixNano || "0");
+    const milliseconds = nanoseconds / 1_000_000n;
+    const date = new Date(Number(milliseconds));
+    if (!Number.isFinite(date.getTime())) return;
+    element.textContent = new Intl.DateTimeFormat(undefined, {
+      year: "numeric",
+      month: "short",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      fractionalSecondDigits: 3,
+    }).format(date);
+    const fraction = (nanoseconds % 1_000_000_000n).toString().padStart(9, "0");
+    element.title = date.toISOString().replace(/\.\d{3}Z$/, `.${fraction}Z`);
+  } catch {
+    // Keep the raw nanosecond value when the browser cannot format it.
+  }
+}
+
+function formatTimestamps(root = document) {
+  for (const element of root.querySelectorAll("time[data-unix-nano]")) formatTimestamp(element);
+}
+
+function decorateTelemetry(root = document) {
+  for (const section of root.querySelectorAll("[data-special-section]")) {
+    const populated = [...section.querySelectorAll("[data-special-value]")]
+      .some((value) => value.textContent.trim() !== "");
+    section.hidden = !populated;
+  }
+  for (const status of root.querySelectorAll("[data-span-status]")) {
+    const value = status.dataset.spanStatus;
+    if (value === "Error") {
+      status.textContent = "⚠ Error";
+      status.classList.add("text-red-400");
+    } else if (value === "OK") {
+      status.textContent = "✓ OK";
+      status.classList.add("text-emerald-400");
+    } else {
+      status.hidden = true;
+    }
+  }
+  for (const status of root.querySelectorAll("[data-http-status]")) {
+    const code = Number(status.dataset.httpStatus);
+    if (!code) {
+      status.hidden = true;
+    } else if (code >= 400) {
+      status.textContent = `⚠ ${code}`;
+      status.classList.add("text-red-400");
+    } else {
+      status.textContent = String(code);
+      status.classList.add("text-emerald-400");
+    }
+  }
+}
+
+async function openTrace(opener) {
+  const traceId = opener.dataset.traceId;
+  const slot = document.querySelector("#trace-modal-slot");
+  if (!slot || !/^[0-9a-f]{32}$/i.test(traceId ?? "")) return;
+
+  try {
+    const response = await fetch(`/partials/traces/${encodeURIComponent(traceId)}`, {
+      headers: { Accept: "text/html" },
+      cache: "no-store",
+    });
+    if (!response.ok) return;
+    slot.innerHTML = await response.text();
+    const dialog = slot.querySelector("#trace-dialog");
+    if (!dialog) return;
+    arrangeTraceTree(dialog);
+    formatTimestamps(dialog);
+    decorateTelemetry(dialog);
+    dialog.showModal();
+  } catch {
+    // Leave the trace list usable when a detail request fails.
+  }
+}
+
 document.addEventListener("click", (event) => {
   const target = event.target instanceof Element ? event.target : null;
   if (target?.closest("[data-status-open]")) openStatus();
+  const traceOpener = target?.closest("[data-trace-open]");
+  if (traceOpener) openTrace(traceOpener);
 });
+
+document.addEventListener("keydown", (event) => {
+  const target = event.target instanceof Element ? event.target.closest("[data-trace-open]") : null;
+  if (target && (event.key === "Enter" || event.key === " ")) {
+    event.preventDefault();
+    openTrace(target);
+  }
+});
+
+formatTimestamps();
+decorateTelemetry();

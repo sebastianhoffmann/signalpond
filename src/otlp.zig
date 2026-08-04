@@ -660,6 +660,40 @@ test "stock exporter metric points enter deduplicated metric storage" {
     try std.testing.expect(view.parts.item.len != 0);
 }
 
+test "stock exporter spans enter normalized trace storage" {
+    const trace_storage = @import("traces.zig");
+    const normalized_span = @import("normalized_span.zig");
+    const fixtures = @import("otlp_dotnet_fixture");
+    var metadata: [64 * 1024]u8 = undefined;
+    var trace_store = try trace_storage.Store.init(&metadata, std.heap.pageSize());
+    defer trace_store.deinit();
+
+    const Sink = struct {
+        store: *trace_storage.Store,
+
+        fn onItem(self: *@This(), item: Item) !void {
+            _ = try self.store.insert(.{
+                .resource = item.resource,
+                .scope = item.scope,
+                .record = item.record,
+                .trace_id = item.key,
+                .span_id = item.secondary,
+                .parent_span_id = item.parent_span_id,
+                .start_timestamp = item.timestamp,
+                .end_timestamp = item.end_timestamp,
+                .kind = item.kind,
+            });
+        }
+    };
+    var sink: Sink = .{ .store = &trace_store };
+    try visitItems(.traces, fixtures.traces, &sink);
+
+    try std.testing.expectEqual(@as(usize, 1), trace_store.count);
+    const view = trace_store.get(trace_store.newestHandle().?).?;
+    try std.testing.expectEqualStrings("stock-dotnet-span", normalized_span.findField(view.blob, .name));
+    try std.testing.expect(view.blob.len < fixtures.traces.len);
+}
+
 test "metric series key excludes point values and timestamps" {
     const first = [_]u8{ 0x0a, 0x01, 'x', 0x2a, 0x0c, 0x0a, 0x0a, 0x19, 1, 0, 0, 0, 0, 0, 0, 0 };
     const second = [_]u8{ 0x0a, 0x01, 'x', 0x2a, 0x0c, 0x0a, 0x0a, 0x19, 2, 0, 0, 0, 0, 0, 0, 0 };
