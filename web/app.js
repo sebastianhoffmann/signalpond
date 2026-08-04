@@ -123,15 +123,30 @@ function formatTimestamp(element) {
     const milliseconds = nanoseconds / 1_000_000n;
     const date = new Date(Number(milliseconds));
     if (!Number.isFinite(date.getTime())) return;
-    element.textContent = new Intl.DateTimeFormat(undefined, {
-      year: "numeric",
-      month: "short",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      fractionalSecondDigits: 3,
-    }).format(date);
+    const part = element.dataset.timestampPart;
+    const options = part === "time"
+      ? {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+          fractionalSecondDigits: 3,
+        }
+      : part === "date"
+        ? {
+            year: "numeric",
+            month: "short",
+            day: "2-digit",
+          }
+        : {
+            year: "numeric",
+            month: "short",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+            fractionalSecondDigits: 3,
+          };
+    element.textContent = new Intl.DateTimeFormat(undefined, options).format(date);
     const fraction = (nanoseconds % 1_000_000_000n).toString().padStart(9, "0");
     element.title = date.toISOString().replace(/\.\d{3}Z$/, `.${fraction}Z`);
   } catch {
@@ -173,6 +188,50 @@ function decorateTelemetry(root = document) {
       status.classList.add("text-emerald-400");
     }
   }
+}
+
+function renderMetricChart(dialog) {
+  const section = dialog.querySelector("[data-metric-chart-section]");
+  const container = dialog.querySelector("[data-metric-chart]");
+  if (!section || !container) return;
+  const points = [...dialog.querySelectorAll("[data-metric-point]")]
+    .map((element) => ({
+      timestamp: Number(element.dataset.timestamp),
+      value: Number(element.dataset.value),
+    }))
+    .filter((point) => Number.isFinite(point.timestamp) && Number.isFinite(point.value))
+    .reverse();
+  if (points.length < 2) return;
+
+  const width = 800;
+  const height = 160;
+  const padding = 12;
+  const minimum = Math.min(...points.map((point) => point.value));
+  const maximum = Math.max(...points.map((point) => point.value));
+  const range = maximum - minimum || 1;
+  const firstTime = points[0].timestamp;
+  const timeRange = points.at(-1).timestamp - firstTime || 1;
+  const coordinates = points.map((point) => {
+    const x = padding + ((point.timestamp - firstTime) / timeRange) * (width - padding * 2);
+    const y = height - padding - ((point.value - minimum) / range) * (height - padding * 2);
+    return `${x},${y}`;
+  }).join(" ");
+
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("class", "h-full w-full");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", `Metric values from ${minimum} to ${maximum}`);
+  const line = document.createElementNS(svg.namespaceURI, "polyline");
+  line.setAttribute("points", coordinates);
+  line.setAttribute("fill", "none");
+  line.setAttribute("stroke", "#38bdf8");
+  line.setAttribute("stroke-width", "2");
+  line.setAttribute("vector-effect", "non-scaling-stroke");
+  svg.append(line);
+  container.replaceChildren(svg);
+  section.hidden = false;
 }
 
 async function openTrace(opener) {
@@ -238,6 +297,28 @@ async function openScope(opener) {
   }
 }
 
+async function openMetric(opener) {
+  const seriesKey = opener.dataset.seriesKey;
+  const slot = document.querySelector("#metric-modal-slot");
+  if (!slot || !/^[0-9a-f]{32}$/i.test(seriesKey ?? "")) return;
+
+  try {
+    const response = await fetch(`/partials/metrics/${encodeURIComponent(seriesKey)}`, {
+      headers: { Accept: "text/html" },
+      cache: "no-store",
+    });
+    if (!response.ok) return;
+    slot.innerHTML = await response.text();
+    const dialog = slot.querySelector("#metric-dialog");
+    if (!dialog) return;
+    formatTimestamps(dialog);
+    renderMetricChart(dialog);
+    dialog.showModal();
+  } catch {
+    // Keep the metric list usable when loading fails.
+  }
+}
+
 document.addEventListener("click", (event) => {
   const target = event.target instanceof Element ? event.target : null;
   if (target?.closest("[data-status-open]")) openStatus();
@@ -245,6 +326,11 @@ document.addEventListener("click", (event) => {
   if (scopeOpener) {
     event.preventDefault();
     openScope(scopeOpener);
+    return;
+  }
+  const metricOpener = target?.closest("[data-metric-open]");
+  if (metricOpener) {
+    openMetric(metricOpener);
     return;
   }
   const resourceOpener = target?.closest("[data-resource-open]");
@@ -258,7 +344,13 @@ document.addEventListener("click", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (event.target instanceof Element && event.target.closest("[data-resource-open]")) return;
+  if (event.target instanceof Element && event.target.closest("[data-resource-open], [data-scope-open]")) return;
+  const metricTarget = event.target instanceof Element ? event.target.closest("[data-metric-open]") : null;
+  if (metricTarget && (event.key === "Enter" || event.key === " ")) {
+    event.preventDefault();
+    openMetric(metricTarget);
+    return;
+  }
   const target = event.target instanceof Element ? event.target.closest("[data-trace-open]") : null;
   if (target && (event.key === "Enter" || event.key === " ")) {
     event.preventDefault();

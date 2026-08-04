@@ -1,17 +1,16 @@
-<article class="rounded border border-slate-800 p-4" data-sequence="##SEQUENCE##">
-  <h2 class="font-medium">##NAME##</h2>
-  <p>##DESCRIPTION##</p>
-  <dl>
-    <dt>sequence</dt><dd>##SEQUENCE##</dd>
-    <dt>unit</dt><dd>##UNIT##</dd>
-    <dt>timestamp_unix_nano</dt><dd>##TIMESTAMP##</dd>
-    <dt>start_timestamp_unix_nano</dt><dd>##START_TIMESTAMP##</dd>
-    <dt>kind</dt><dd>##KIND##</dd>
-    <dt>temporality</dt><dd>##TEMPORALITY##</dd>
-    <dt>monotonic</dt><dd>##MONOTONIC##</dd>
-    <dt>series_key</dt><dd><code>##SERIES_KEY##</code></dd>
-  </dl>
-  <h3>resource ID</h3><pre>##RESOURCE_HEX##</pre>
-  <h3>scope ID</h3><pre>##SCOPE_HEX##</pre>
-  <h3>point protobuf</h3><pre>##POINT_HEX##</pre>
-</article>
+<tr tabindex="0" role="button" data-metric-open data-series-key="##SERIES_KEY##" class="cursor-pointer bg-slate-950 outline-none hover:bg-slate-900 focus:bg-slate-900 focus:ring-2 focus:ring-inset focus:ring-sky-500">
+  <td class="max-w-xl px-4 py-3">
+    <div class="font-medium text-slate-100">##NAME##</div>
+    <div class="truncate text-xs text-slate-500">##DESCRIPTION##</div>
+  </td>
+  <td class="whitespace-nowrap px-4 py-3">
+    <div class="text-slate-200">##SERVICE_NAME##</div>
+    <div class="text-xs text-slate-500">##SERVICE_INSTANCE##</div>
+  </td>
+  <td class="whitespace-nowrap px-4 py-3 font-mono text-sky-300">##LAST_VALUE##</td>
+  <td class="whitespace-nowrap px-4 py-3">
+    <div class="text-slate-400"><time data-unix-nano="##TIMESTAMP##" data-timestamp-part="time">##TIMESTAMP##</time></div>
+    <div class="text-xs text-slate-500"><time data-unix-nano="##TIMESTAMP##" data-timestamp-part="date">##TIMESTAMP##</time></div>
+  </td>
+  <td class="whitespace-nowrap px-4 py-3 text-right font-mono text-slate-400">##POINT_COUNT##</td>
+</tr>

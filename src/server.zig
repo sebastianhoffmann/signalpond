@@ -34,6 +34,7 @@ const HtmlRenderState = union(enum) {
     resource_detail: resource_storage.RenderState,
     scope_detail: scope_storage.RenderState,
     metrics: metric_storage.RenderState,
+    metric_detail: metric_storage.DetailRenderState,
     status: status_partial.RenderState,
 };
 
@@ -345,6 +346,13 @@ pub const Server = struct {
                 return;
             }
             if (send_body) self.prepareScopeDetail(index, scope_id, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+        } else if (parseMetricDetailTarget(head.target)) |series_key| {
+            self.discardInput(index, head_len, 0);
+            const state = metric_storage.beginDetail(&self.metrics_store, series_key) orelse {
+                self.preparePlain(index, "404 Not Found", "metric series not retained\n", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+                return;
+            };
+            if (send_body) self.prepareMetricDetail(index, state, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
         } else if (std.mem.eql(u8, head.target, "/")) {
             self.discardInput(index, head_len, 0);
             self.prepareRedirect(index, "/traces", head.keep_alive);
@@ -650,6 +658,17 @@ pub const Server = struct {
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
+    fn prepareMetricDetail(self: *Server, index: usize, state: metric_storage.DetailRenderState, keep_alive: bool) void {
+        const output = self.outputBuffer(index);
+        var writer: std.Io.Writer = .fixed(output);
+        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
+        const conn = &self.connections[index];
+        conn.html_render_state = .{ .metric_detail = state };
+        conn.html_finished = false;
+        conn.asset_generation = self.assets.generation;
+        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
+    }
+
     fn prepareHtmlChunk(self: *Server, index: usize) void {
         const conn = &self.connections[index];
         if (conn.html_finished) {
@@ -704,8 +723,16 @@ pub const Server = struct {
                 done = result.done;
             },
             .metrics => {
-                const result = metric_storage.renderPage(&self.metrics_store, &self.assets, &conn.html_render_state.metrics, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = metric_storage.renderPage(&self.metrics_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.metrics, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("template rendering failed: {t}\n", .{err});
+                    return self.closeConnection(index);
+                };
+                length = result.length;
+                done = result.done;
+            },
+            .metric_detail => {
+                const result = metric_storage.renderDetail(&self.metrics_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.metric_detail, output[payload_offset .. output.len - 2]) catch |err| {
+                    std.debug.print("metric detail template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
                 length = result.length;
@@ -1058,6 +1085,18 @@ fn parseScopeDetailTarget(target: []const u8) ?u8 {
     return if (value == 0) null else value;
 }
 
+fn parseMetricDetailTarget(target: []const u8) ?[16]u8 {
+    const prefix = "/partials/metrics/";
+    if (!std.mem.startsWith(u8, target, prefix) or target.len != prefix.len + 32) return null;
+    var key: [16]u8 = undefined;
+    for (&key, 0..) |*byte, index| {
+        const high = hexNibble(target[prefix.len + index * 2]) orelse return null;
+        const low = hexNibble(target[prefix.len + index * 2 + 1]) orelse return null;
+        byte.* = high << 4 | low;
+    }
+    return key;
+}
+
 fn hexNibble(byte: u8) ?u8 {
     return switch (byte) {
         '0'...'9' => byte - '0',
@@ -1116,6 +1155,13 @@ test "scope detail target requires a nonzero byte id" {
     try std.testing.expectEqual(@as(?u8, 255), parseScopeDetailTarget("/partials/scopes/255"));
     try std.testing.expect(parseScopeDetailTarget("/partials/scopes/0") == null);
     try std.testing.expect(parseScopeDetailTarget("/partials/scopes/256") == null);
+}
+
+test "metric detail target requires one hexadecimal series key" {
+    const parsed = parseMetricDetailTarget("/partials/metrics/0123456789abcdefABCDEF0123456789").?;
+    try std.testing.expectEqual(@as(u8, 0x01), parsed[0]);
+    try std.testing.expectEqual(@as(u8, 0x89), parsed[15]);
+    try std.testing.expect(parseMetricDetailTarget("/partials/metrics/not-a-key") == null);
 }
 
 test "bounded connection storage survives churn without growing" {

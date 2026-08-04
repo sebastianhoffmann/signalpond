@@ -831,10 +831,12 @@ test "trace page renders preprocessed layout and item templates" {
     }
     const page = complete[0..complete_len];
     try std.testing.expect(std.mem.indexOf(u8, page, "<title>Monit traces</title>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, page, ">GET /x</td>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, ">GET /x</div>") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, ">child</") == null);
     try std.testing.expect(std.mem.indexOf(u8, page, "ab000000000000000000000000000000") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "data-resource-open") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "data-timestamp-part=\"time\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, "data-timestamp-part=\"date\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, page, "##") == null);
     try std.testing.expect(std.mem.endsWith(u8, page, "</html>\n"));
 }

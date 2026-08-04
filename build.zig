@@ -20,6 +20,8 @@ pub fn build(b: *std.Build) void {
     options.addOption([]const u8, "log_list_item_html", @embedFile("web/log_list_item.html"));
     options.addOption([]const u8, "metrics_html", @embedFile("web/metrics.html"));
     options.addOption([]const u8, "metric_list_item_html", @embedFile("web/metric_list_item.html"));
+    options.addOption([]const u8, "metric_detail_html", @embedFile("web/metric_detail.html"));
+    options.addOption([]const u8, "metric_detail_point_html", @embedFile("web/metric_detail_point.html"));
     options.addOption([]const u8, "status_html", @embedFile("web/status.html"));
     options.addOption([]const u8, "app_css", @embedFile("web/app.css"));
     options.addOption([]const u8, "app_js", @embedFile("web/app.js"));

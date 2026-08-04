@@ -19,6 +19,24 @@ pub fn hexDigit(nibble: u8) u8 {
     return "0123456789abcdef"[nibble & 0x0f];
 }
 
+pub fn formatByteSize(value: f64, buffer: []u8) []const u8 {
+    const units = [_][]const u8{ "B", "KB", "MB", "GB", "TB" };
+    var divisor: f64 = 1;
+    var unit: usize = 0;
+    while (unit + 1 < units.len and @abs(value) >= divisor * 1024) : (unit += 1) divisor *= 1024;
+
+    const rendered = std.fmt.float.render(buffer, value / divisor, .{
+        .mode = .decimal,
+        .precision = 1,
+    }) catch return "value too large";
+    var end = rendered.len;
+    if (std.mem.endsWith(u8, rendered, ".0")) end -= 2;
+    if (end + 1 + units[unit].len > buffer.len) return "value too large";
+    buffer[end] = ' ';
+    @memcpy(buffer[end + 1 ..][0..units[unit].len], units[unit]);
+    return buffer[0 .. end + 1 + units[unit].len];
+}
+
 pub fn copyBytes(source: []const u8, source_index: *usize, output: []u8, length: *usize) bool {
     const count = @min(source.len - source_index.*, output.len - length.*);
     @memcpy(output[length.*..][0..count], source[source_index.*..][0..count]);

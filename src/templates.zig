@@ -106,7 +106,40 @@ pub const MetricItemPart = union(enum) {
     series_key,
     resource_hex,
     scope_hex,
-    point_hex,
+    service_name,
+    service_instance,
+    scope_name,
+    scope_version,
+    last_value,
+    point_count,
+};
+
+pub const MetricDetailPart = union(enum) {
+    blob: []const u8,
+    name,
+    description,
+    unit,
+    kind,
+    temporality,
+    monotonic,
+    series_key,
+    resource_id,
+    service_name,
+    service_instance,
+    scope_id,
+    scope_name,
+    scope_version,
+    attribute_bag,
+    point_loop,
+};
+
+pub const MetricDetailPointPart = union(enum) {
+    blob: []const u8,
+    sequence,
+    timestamp,
+    start_timestamp,
+    value,
+    point_data,
 };
 
 pub const StatusPart = union(enum) {
@@ -221,6 +254,8 @@ pub const Assets = struct {
     log_item: Template(LogItemPart) = .{},
     metrics: Template(MetricsPart) = .{},
     metric_item: Template(MetricItemPart) = .{},
+    metric_detail: Template(MetricDetailPart) = .{},
+    metric_detail_point: Template(MetricDetailPointPart) = .{},
     status: Template(StatusPart) = .{},
     css: BlobAsset = .{},
     js: BlobAsset = .{},
@@ -244,6 +279,8 @@ pub const Assets = struct {
             try result.ensureLogItem();
             try result.ensureMetrics();
             try result.ensureMetricItem();
+            try result.ensureMetricDetail();
+            try result.ensureMetricDetailPoint();
             try result.ensureStatus();
             _ = try result.ensureCss();
             _ = try result.ensureJs();
@@ -264,6 +301,8 @@ pub const Assets = struct {
         self.log_item.release(self.allocator);
         self.metrics.release(self.allocator);
         self.metric_item.release(self.allocator);
+        self.metric_detail.release(self.allocator);
+        self.metric_detail_point.release(self.allocator);
         self.status.release(self.allocator);
         self.css.release(self.allocator);
         self.js.release(self.allocator);
@@ -300,6 +339,8 @@ pub const Assets = struct {
                     self.log_item.dirty = true;
                     self.metrics.dirty = true;
                     self.metric_item.dirty = true;
+                    self.metric_detail.dirty = true;
+                    self.metric_detail_point.dirty = true;
                     self.status.dirty = true;
                     self.css.dirty = true;
                     self.js.dirty = true;
@@ -499,6 +540,40 @@ pub const Assets = struct {
         self.metric_item.replace(self.allocator, source, parts);
     }
 
+    pub fn ensureMetricDetail(self: *Assets) !void {
+        if (!self.metric_detail.dirty) return;
+        self.metric_detail.dirty = false;
+        const source = self.load("metric_detail.html", build_options.metric_detail_html) catch |err| {
+            if (self.metric_detail.parts.len == 0) return err;
+            reportReloadFailure("metric_detail.html", err);
+            return;
+        };
+        const parts = parseMetricDetail(self.allocator, source) catch |err| {
+            self.allocator.free(source);
+            if (self.metric_detail.parts.len == 0) return err;
+            reportReloadFailure("metric_detail.html", err);
+            return;
+        };
+        self.metric_detail.replace(self.allocator, source, parts);
+    }
+
+    pub fn ensureMetricDetailPoint(self: *Assets) !void {
+        if (!self.metric_detail_point.dirty) return;
+        self.metric_detail_point.dirty = false;
+        const source = self.load("metric_detail_point.html", build_options.metric_detail_point_html) catch |err| {
+            if (self.metric_detail_point.parts.len == 0) return err;
+            reportReloadFailure("metric_detail_point.html", err);
+            return;
+        };
+        const parts = parseMetricDetailPoint(self.allocator, source) catch |err| {
+            self.allocator.free(source);
+            if (self.metric_detail_point.parts.len == 0) return err;
+            reportReloadFailure("metric_detail_point.html", err);
+            return;
+        };
+        self.metric_detail_point.replace(self.allocator, source, parts);
+    }
+
     pub fn ensureStatus(self: *Assets) !void {
         if (!self.status.dirty) return;
         self.status.dirty = false;
@@ -582,6 +657,12 @@ pub const Assets = struct {
             break :blk true;
         } else if (std.mem.eql(u8, name, "metric_list_item.html")) blk: {
             self.metric_item.dirty = true;
+            break :blk true;
+        } else if (std.mem.eql(u8, name, "metric_detail.html")) blk: {
+            self.metric_detail.dirty = true;
+            break :blk true;
+        } else if (std.mem.eql(u8, name, "metric_detail_point.html")) blk: {
+            self.metric_detail_point.dirty = true;
             break :blk true;
         } else if (std.mem.eql(u8, name, "status.html")) blk: {
             self.status.dirty = true;
@@ -787,7 +868,50 @@ fn parseMetricItem(allocator: std.mem.Allocator, source: []const u8) ![]MetricIt
         .{ .name = "SERIES_KEY", .part = .series_key },
         .{ .name = "RESOURCE_HEX", .part = .resource_hex },
         .{ .name = "SCOPE_HEX", .part = .scope_hex },
-        .{ .name = "POINT_HEX", .part = .point_hex },
+        .{ .name = "SERVICE_NAME", .part = .service_name },
+        .{ .name = "SERVICE_INSTANCE", .part = .service_instance },
+        .{ .name = "SCOPE_NAME", .part = .scope_name },
+        .{ .name = "SCOPE_VERSION", .part = .scope_version },
+        .{ .name = "LAST_VALUE", .part = .last_value },
+        .{ .name = "POINT_COUNT", .part = .point_count },
+    });
+}
+
+fn parseMetricDetail(allocator: std.mem.Allocator, source: []const u8) ![]MetricDetailPart {
+    const parts = try parseParts(MetricDetailPart, allocator, source, &.{
+        .{ .name = "NAME", .part = .name },
+        .{ .name = "DESCRIPTION", .part = .description },
+        .{ .name = "UNIT", .part = .unit },
+        .{ .name = "KIND", .part = .kind },
+        .{ .name = "TEMPORALITY", .part = .temporality },
+        .{ .name = "MONOTONIC", .part = .monotonic },
+        .{ .name = "SERIES_KEY", .part = .series_key },
+        .{ .name = "RESOURCE_ID", .part = .resource_id },
+        .{ .name = "SERVICE_NAME", .part = .service_name },
+        .{ .name = "SERVICE_INSTANCE", .part = .service_instance },
+        .{ .name = "SCOPE_ID", .part = .scope_id },
+        .{ .name = "SCOPE_NAME", .part = .scope_name },
+        .{ .name = "SCOPE_VERSION", .part = .scope_version },
+        .{ .name = "ATTRIBUTE_BAG", .part = .attribute_bag },
+        .{ .name = "POINT_LOOP", .part = .point_loop },
+    });
+    errdefer allocator.free(parts);
+    var loop_count: usize = 0;
+    for (parts) |part| switch (part) {
+        .point_loop => loop_count += 1,
+        else => {},
+    };
+    if (loop_count != 1) return error.ExpectedOneMetricPointLoopPlaceholder;
+    return parts;
+}
+
+fn parseMetricDetailPoint(allocator: std.mem.Allocator, source: []const u8) ![]MetricDetailPointPart {
+    return parseParts(MetricDetailPointPart, allocator, source, &.{
+        .{ .name = "SEQUENCE", .part = .sequence },
+        .{ .name = "TIMESTAMP", .part = .timestamp },
+        .{ .name = "START_TIMESTAMP", .part = .start_timestamp },
+        .{ .name = "VALUE", .part = .value },
+        .{ .name = "POINT_DATA", .part = .point_data },
     });
 }
 

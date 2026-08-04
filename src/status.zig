@@ -109,7 +109,7 @@ fn fillValues(part: templates.StatusPart, v: Values) struct { used: u64, capacit
 
 fn copyPercentage(used: u64, capacity: u64, state: *RenderState, output: []u8, length: *usize) bool {
     const tenths: u64 = if (capacity == 0) 0 else @intCast(@as(u128, used) * 1000 / capacity);
-    var buffer: [32]u8 = undefined;
+    var buffer: [64]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
     if (tenths % 10 == 0)
         writer.print("{d}%", .{tenths / 10}) catch unreachable
@@ -161,19 +161,8 @@ fn isByteValue(part: templates.StatusPart) bool {
 }
 
 fn copyBytesValue(value: u64, state: *RenderState, output: []u8, length: *usize) bool {
-    const units = [_][]const u8{ "B", "KB", "MB", "GB", "TB" };
-    var divisor: u64 = 1;
-    var unit: usize = 0;
-    while (unit + 1 < units.len and value >= divisor * 1024) : (unit += 1) divisor *= 1024;
-    var buffer: [32]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    if (unit == 0 or value % divisor == 0) {
-        writer.print("{d} {s}", .{ value / divisor, units[unit] }) catch unreachable;
-    } else {
-        const tenths = value % divisor * 10 / divisor;
-        writer.print("{d}.{d} {s}", .{ value / divisor, tenths, units[unit] }) catch unreachable;
-    }
-    return html.copyBytes(writer.buffered(), &state.source_index, output, length);
+    var buffer: [64]u8 = undefined;
+    return html.copyBytes(html.formatByteSize(@floatFromInt(value), &buffer), &state.source_index, output, length);
 }
 
 fn numericValue(part: templates.StatusPart, v: Values) u64 {

@@ -1,0 +1,11 @@
+<details data-metric-point data-timestamp="##TIMESTAMP##" data-value="##VALUE##" class="rounded border border-slate-800 bg-slate-950/50">
+  <summary class="grid cursor-pointer list-none grid-cols-[minmax(14rem,1fr)_minmax(10rem,1fr)_max-content] items-center gap-4 px-3 py-2 [&::-webkit-details-marker]:hidden">
+    <time data-unix-nano="##TIMESTAMP##" class="text-sm text-slate-300">##TIMESTAMP##</time>
+    <span class="font-mono text-sky-300">##VALUE##</span>
+    <span class="text-xs text-slate-600"># ##SEQUENCE##</span>
+  </summary>
+  <div class="border-t border-slate-800 p-3 text-xs text-slate-400">
+    <div>Start: <time data-unix-nano="##START_TIMESTAMP##">##START_TIMESTAMP##</time></div>
+    <pre class="mt-2 overflow-x-auto whitespace-pre-wrap break-words font-mono text-slate-300">##POINT_DATA##</pre>
+  </div>
+</details>
