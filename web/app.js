@@ -191,6 +191,7 @@ function decorateTelemetry(root = document) {
 }
 
 const liveUpdateIntervalMs = 1_000;
+const liveScrollThresholdPx = 8;
 let liveUpdateInFlight = false;
 let signalFilters = null;
 
@@ -330,26 +331,114 @@ function liveUpdateTarget() {
     ["traces", document.querySelector("#trace-list")],
     ["metrics", document.querySelector("#metric-list")],
   ];
-  for (const [signal, list] of candidates) if (list) return { signal, list, cursor: newestRenderedSequence(list) };
+  for (const [signal, list] of candidates) if (list) return {
+    signal,
+    list,
+    cursor: newestRenderedSequence(list),
+    button: document.querySelector("[data-live-toggle]"),
+    manualPaused: false,
+    automaticPaused: false,
+    automaticScrollPause: signal === "logs" || signal === "traces",
+    scrollReferenceY: window.scrollY,
+    ignoreScroll: false,
+    error: false,
+  };
   return null;
 }
 
+function liveUpdatesPaused(target) {
+  return target.manualPaused || target.automaticPaused;
+}
+
+function updateLiveControl(target) {
+  const button = target.button;
+  if (!(button instanceof HTMLButtonElement)) return;
+  const paused = liveUpdatesPaused(target);
+  const label = button.querySelector("[data-live-label]");
+  const error = button.querySelector("[data-live-error]");
+  if (label) label.textContent = paused ? "Resume" : "Pause";
+  if (error instanceof HTMLElement) error.hidden = !target.error;
+  button.setAttribute("aria-pressed", String(paused));
+  button.title = target.manualPaused
+    ? "Live updates manually paused"
+    : target.automaticPaused
+      ? "Live updates paused while scrolling down"
+      : target.error
+        ? "Live update failed; retrying"
+        : "Pause live updates";
+}
+
+function setLiveUpdateError(target, failed) {
+  if (target.error === failed) return;
+  target.error = failed;
+  updateLiveControl(target);
+}
+
+function resumeLiveUpdates(target) {
+  const wasPaused = liveUpdatesPaused(target);
+  target.manualPaused = false;
+  target.automaticPaused = false;
+  target.scrollReferenceY = window.scrollY;
+  updateLiveControl(target);
+  if (wasPaused) pollLiveUpdates(target);
+}
+
+function toggleLiveUpdates(target) {
+  if (liveUpdatesPaused(target)) {
+    resumeLiveUpdates(target);
+  } else {
+    target.manualPaused = true;
+    updateLiveControl(target);
+  }
+}
+
+function handleLiveScroll(target) {
+  if (!target.automaticScrollPause || target.ignoreScroll) return;
+  const current = window.scrollY;
+  const difference = current - target.scrollReferenceY;
+  if (Math.abs(difference) < liveScrollThresholdPx) return;
+  target.scrollReferenceY = current;
+  if (target.manualPaused) return;
+
+  if (difference > 0) {
+    if (!target.automaticPaused) {
+      target.automaticPaused = true;
+      updateLiveControl(target);
+    }
+  } else if (target.automaticPaused) {
+    target.automaticPaused = false;
+    updateLiveControl(target);
+    pollLiveUpdates(target);
+  }
+}
+
 async function pollLiveUpdates(target) {
-  if (liveUpdateInFlight || document.hidden) return;
+  if (liveUpdateInFlight || document.hidden || liveUpdatesPaused(target)) return;
   liveUpdateInFlight = true;
   try {
     const response = await fetch(`/partials/${target.signal}?after=${target.cursor}`, {
       headers: { Accept: "text/html" },
       cache: "no-store",
     });
-    if (!response.ok) return;
+    if (!response.ok) {
+      setLiveUpdateError(target, true);
+      return;
+    }
     const html = await response.text();
+    setLiveUpdateError(target, false);
+    if (liveUpdatesPaused(target)) return;
     const oldest = parseSequence(response.headers.get("X-Monit-Oldest-Sequence"));
     const newest = parseSequence(response.headers.get("X-Monit-Newest-Sequence"));
+    target.ignoreScroll = true;
     applyLiveUpdate(target.signal, target.list, html, oldest);
+    window.requestAnimationFrame(() => {
+      target.scrollReferenceY = window.scrollY;
+      target.ignoreScroll = false;
+    });
     if (newest > target.cursor) target.cursor = newest;
   } catch {
-    // A later poll catches up from the same sequence cursor.
+    setLiveUpdateError(target, true);
+    // The normal polling interval retries from the same sequence cursor.
   } finally {
     liveUpdateInFlight = false;
   }
@@ -358,6 +447,11 @@ async function pollLiveUpdates(target) {
 function startLiveUpdates() {
   const target = liveUpdateTarget();
   if (!target) return;
+  updateLiveControl(target);
+  target.button?.addEventListener("click", () => toggleLiveUpdates(target));
+  if (target.automaticScrollPause) {
+    window.addEventListener("scroll", () => handleLiveScroll(target), { passive: true });
+  }
   pollLiveUpdates(target);
   window.setInterval(() => pollLiveUpdates(target), liveUpdateIntervalMs);
   document.addEventListener("visibilitychange", () => {

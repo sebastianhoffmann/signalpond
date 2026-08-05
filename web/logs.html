@@ -12,6 +12,9 @@
       Filter logs
       <input data-text-filter type="search" autocomplete="off" placeholder="Search log text" class="rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600">
     </label>
+    <button type="button" data-live-toggle aria-pressed="false" class="flex items-center gap-2 rounded border border-slate-700 bg-slate-900 px-3 py-2 text-sm font-medium text-slate-200 hover:border-slate-500">
+      <span data-live-label>Pause</span><span data-live-error class="text-red-400" title="Live updates failed; retrying" hidden>●</span>
+    </button>
   </div>
   <div id="log-list" class="mt-6 space-y-4">
     ##LOG_LOOP##
