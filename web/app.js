@@ -1,6 +1,60 @@
 const statusRefreshIntervalMs = 5_000;
 let statusRefreshTimer = null;
 let statusRefreshActive = false;
+let oidcSessionExpired = false;
+let oidcPopup = null;
+let activeLiveUpdateTarget = null;
+
+class OidcSessionExpiredError extends Error {}
+
+function setOidcSessionExpired() {
+  oidcSessionExpired = true;
+  if (activeLiveUpdateTarget) updateLiveControl(activeLiveUpdateTarget);
+}
+
+async function authenticatedFetch(input, init) {
+  const response = await fetch(input, init);
+  if (response.status === 401) {
+    setOidcSessionExpired();
+    throw new OidcSessionExpiredError();
+  }
+  return response;
+}
+
+function openOidcSignIn() {
+  if (oidcPopup && !oidcPopup.closed) {
+    oidcPopup.focus();
+    return;
+  }
+  oidcPopup = window.open(
+    "/auth/oidc/reauthenticate",
+    "monit-oidc-reauthenticate",
+    "popup,width=720,height=760",
+  );
+}
+
+function completeOidcSignIn() {
+  if (!oidcSessionExpired) return;
+  oidcSessionExpired = false;
+  oidcPopup = null;
+  if (!activeLiveUpdateTarget) return;
+  setLiveUpdateError(activeLiveUpdateTarget, false);
+  updateLiveControl(activeLiveUpdateTarget);
+  pollLiveUpdates(activeLiveUpdateTarget);
+}
+
+window.addEventListener("message", (event) => {
+  if (event.origin === window.location.origin && event.data === "monit:oidc-reauthenticated") {
+    completeOidcSignIn();
+  }
+});
+
+if (typeof BroadcastChannel === "function") {
+  const oidcChannel = new BroadcastChannel("monit-oidc");
+  oidcChannel.addEventListener("message", (event) => {
+    if (event.data === "reauthenticated") completeOidcSignIn();
+  });
+}
 
 function stopStatusPolling() {
   if (statusRefreshTimer !== null) window.clearInterval(statusRefreshTimer);
@@ -17,7 +71,7 @@ async function refreshStatus(openAfterLoad = false) {
     const current = slot.querySelector("#status-dialog");
     const keepOpen = openAfterLoad || (current?.open ?? false);
     const scrollTop = current?.scrollTop ?? 0;
-    const response = await fetch("/partials/status", {
+    const response = await authenticatedFetch("/partials/status", {
       headers: { Accept: "text/html" },
       cache: "no-store",
     });
@@ -206,7 +260,7 @@ async function loadRelatedLogs(traceId, dialog) {
   const container = dialog.querySelector("[data-trace-related-logs]");
   if (!container) return;
   try {
-    const response = await fetch(`/partials/traces/${encodeURIComponent(traceId)}/logs`, {
+    const response = await authenticatedFetch(`/partials/traces/${encodeURIComponent(traceId)}/logs`, {
       headers: { Accept: "text/html" },
       cache: "no-store",
     });
@@ -225,7 +279,8 @@ async function loadRelatedLogs(traceId, dialog) {
   }
 }
 
-const liveUpdateIntervalMs = 1_000;
+const liveUpdateIntervalMs = 3_000;
+const liveUpdateErrorIntervalMs = 10_000;
 const liveScrollThresholdPx = 8;
 let liveUpdateInFlight = false;
 let signalFilters = null;
@@ -377,12 +432,13 @@ function liveUpdateTarget() {
     scrollReferenceY: window.scrollY,
     ignoreScroll: false,
     error: false,
+    pollTimer: null,
   };
   return null;
 }
 
 function liveUpdatesPaused(target) {
-  return target.manualPaused || target.automaticPaused;
+  return oidcSessionExpired || target.manualPaused || target.automaticPaused;
 }
 
 function updateLiveControl(target) {
@@ -391,6 +447,13 @@ function updateLiveControl(target) {
   const paused = liveUpdatesPaused(target);
   const label = button.querySelector("[data-live-label]");
   const error = button.querySelector("[data-live-error]");
+  if (oidcSessionExpired) {
+    if (label) label.textContent = "Session expired. Sign in";
+    if (error instanceof HTMLElement) error.hidden = true;
+    button.setAttribute("aria-pressed", "false");
+    button.title = "Open sign-in window";
+    return;
+  }
   if (label) label.textContent = paused ? "Resume" : "Pause";
   if (error instanceof HTMLElement) error.hidden = !target.error;
   button.setAttribute("aria-pressed", String(paused));
@@ -448,10 +511,14 @@ function handleLiveScroll(target) {
 }
 
 async function pollLiveUpdates(target) {
-  if (liveUpdateInFlight || document.hidden || liveUpdatesPaused(target)) return;
+  if (liveUpdateInFlight) return;
+  if (document.hidden || liveUpdatesPaused(target)) {
+    scheduleLiveUpdate(target);
+    return;
+  }
   liveUpdateInFlight = true;
   try {
-    const response = await fetch(`/partials/${target.signal}?after=${target.cursor}`, {
+    const response = await authenticatedFetch(`/partials/${target.signal}?after=${target.cursor}`, {
       headers: { Accept: "text/html" },
       cache: "no-store",
     });
@@ -471,24 +538,38 @@ async function pollLiveUpdates(target) {
       target.ignoreScroll = false;
     });
     if (newest > target.cursor) target.cursor = newest;
-  } catch {
+  } catch (error) {
     setLiveUpdateError(target, true);
-    // The normal polling interval retries from the same sequence cursor.
+    if (error instanceof OidcSessionExpiredError) setOidcSessionExpired();
+    updateLiveControl(target);
+    // The slower error interval retries from the same sequence cursor.
   } finally {
     liveUpdateInFlight = false;
+    scheduleLiveUpdate(target);
   }
+}
+
+function scheduleLiveUpdate(target) {
+  if (target.pollTimer !== null) window.clearTimeout(target.pollTimer);
+  const delay = target.error ? liveUpdateErrorIntervalMs : liveUpdateIntervalMs;
+  target.pollTimer = window.setTimeout(() => {
+    target.pollTimer = null;
+    pollLiveUpdates(target);
+  }, delay);
 }
 
 function startLiveUpdates() {
   const target = liveUpdateTarget();
   if (!target) return;
+  activeLiveUpdateTarget = target;
   updateLiveControl(target);
-  target.button?.addEventListener("click", () => toggleLiveUpdates(target));
+  target.button?.addEventListener("click", () => {
+    if (oidcSessionExpired) openOidcSignIn(); else toggleLiveUpdates(target);
+  });
   if (target.automaticScrollPause) {
     window.addEventListener("scroll", () => handleLiveScroll(target), { passive: true });
   }
   pollLiveUpdates(target);
-  window.setInterval(() => pollLiveUpdates(target), liveUpdateIntervalMs);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) pollLiveUpdates(target);
   });
@@ -544,7 +625,7 @@ async function openTrace(opener) {
   if (!slot || !/^[0-9a-f]{32}$/i.test(traceId ?? "")) return;
 
   try {
-    const response = await fetch(`/partials/traces/${encodeURIComponent(traceId)}`, {
+    const response = await authenticatedFetch(`/partials/traces/${encodeURIComponent(traceId)}`, {
       headers: { Accept: "text/html" },
       cache: "no-store",
     });
@@ -568,7 +649,7 @@ async function openResource(opener) {
   if (!slot || !/^(?:[1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$/.test(resourceId ?? "")) return;
 
   try {
-    const response = await fetch(`/partials/resources/${encodeURIComponent(resourceId)}`, {
+    const response = await authenticatedFetch(`/partials/resources/${encodeURIComponent(resourceId)}`, {
       headers: { Accept: "text/html" },
       cache: "no-store",
     });
@@ -588,7 +669,7 @@ async function openLog(opener) {
   if (!slot || !/^[1-9][0-9]*$/.test(sequence ?? "")) return;
 
   try {
-    const response = await fetch(`/partials/logs/${encodeURIComponent(sequence)}`, {
+    const response = await authenticatedFetch(`/partials/logs/${encodeURIComponent(sequence)}`, {
       headers: { Accept: "text/html" },
       cache: "no-store",
     });
@@ -610,7 +691,7 @@ async function openScope(opener) {
   if (!slot || !/^(?:[1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$/.test(scopeId ?? "")) return;
 
   try {
-    const response = await fetch(`/partials/scopes/${encodeURIComponent(scopeId)}`, {
+    const response = await authenticatedFetch(`/partials/scopes/${encodeURIComponent(scopeId)}`, {
       headers: { Accept: "text/html" },
       cache: "no-store",
     });
@@ -630,7 +711,7 @@ async function openMetric(opener) {
   if (!slot || !/^[0-9a-f]{32}$/i.test(seriesKey ?? "")) return;
 
   try {
-    const response = await fetch(`/partials/metrics/${encodeURIComponent(seriesKey)}`, {
+    const response = await authenticatedFetch(`/partials/metrics/${encodeURIComponent(seriesKey)}`, {
       headers: { Accept: "text/html" },
       cache: "no-store",
     });

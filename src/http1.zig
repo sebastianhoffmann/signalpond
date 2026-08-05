@@ -10,6 +10,7 @@ pub const Head = struct {
     content_type_protobuf: bool,
     content_encoding: ContentEncoding,
     has_transfer_encoding: bool,
+    cookie: ?[]const u8,
 };
 
 pub const ContentEncoding = enum {
@@ -24,11 +25,16 @@ pub fn parseHead(input: []const u8) !Head {
     var host_count: usize = 0;
     var connection_close = false;
     var connection_keep_alive = false;
+    var cookie: ?[]const u8 = null;
     var iterator = std.http.HeaderIterator.init(input);
     while (iterator.next()) |header| {
         if (!validHeaderName(header.name)) return error.InvalidHeaderName;
         if (!validHeaderValue(header.value)) return error.InvalidHeaderValue;
         if (std.ascii.eqlIgnoreCase(header.name, "host")) host_count += 1;
+        if (std.ascii.eqlIgnoreCase(header.name, "cookie")) {
+            if (cookie != null) return error.MultipleCookieHeaders;
+            cookie = header.value;
+        }
         if (std.ascii.eqlIgnoreCase(header.name, "connection")) {
             var tokens = std.mem.splitScalar(u8, header.value, ',');
             while (tokens.next()) |raw| {
@@ -66,6 +72,7 @@ pub fn parseHead(input: []const u8) !Head {
             else => .unsupported,
         },
         .has_transfer_encoding = parsed.transfer_encoding != .none,
+        .cookie = cookie,
     };
 }
 

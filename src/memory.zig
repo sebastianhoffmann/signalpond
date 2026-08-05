@@ -2,7 +2,7 @@ const std = @import("std");
 const resources = @import("resources.zig");
 const scopes = @import("scopes.zig");
 
-pub const response_bytes_per_client = 2048;
+pub const response_bytes_per_client = 12 * 1024;
 pub const connection_state_reservation = 256;
 pub const pollfd_reservation = 16;
 pub const max_inflight_request_slots = 4;
@@ -40,6 +40,7 @@ pub const OperationalLimits = struct {
     max_clients: usize,
     max_header_bytes: usize,
     max_request_bytes: usize,
+    runtime_bytes: usize = runtime_capacity,
 };
 
 pub const Layout = struct {
@@ -94,7 +95,7 @@ pub const Layout = struct {
         const resource_capacity = resources.memoryCapacity();
         const scope_capacity = scopes.memoryCapacity();
         const global_capacity = try add(resource_capacity, scope_capacity);
-        const operational_capacity = try add(try add(ingestion_capacity, serving_capacity), runtime_capacity);
+        const operational_capacity = try add(try add(ingestion_capacity, serving_capacity), limits.runtime_bytes);
         const total = try add(heap_storage_capacity, try add(global_capacity, operational_capacity));
 
         const logs_offset: usize = 0;
@@ -119,7 +120,7 @@ pub const Layout = struct {
             .scopes = .{ .offset = scopes_offset, .capacity = scope_capacity },
             .ingestion = .{ .offset = ingestion_offset, .capacity = ingestion_capacity },
             .serving = .{ .offset = serving_offset, .capacity = serving_capacity },
-            .runtime = .{ .offset = runtime_offset, .capacity = runtime_capacity },
+            .runtime = .{ .offset = runtime_offset, .capacity = limits.runtime_bytes },
             .ingestion_slots = ingestion_slots,
         };
     }

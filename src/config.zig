@@ -3,6 +3,12 @@ const memory = @import("memory.zig");
 
 pub const minimum_storage_bytes = 512 * 1024;
 pub const minimum_signal_storage_bytes = 64 * 1024;
+pub const oidc_scratch_bytes = 4 * 1024 * 1024;
+
+pub const UiAuth = enum {
+    none,
+    oidc,
+};
 
 pub const Listener = struct {
     host: [4]u8,
@@ -34,6 +40,11 @@ pub const Config = struct {
     max_request_bytes: usize = 4 * 1024 * 1024,
     max_clients: usize = 64,
     max_header_bytes: usize = 16 * 1024,
+    ui_auth: UiAuth = .none,
+    public_url: ?[]const u8 = null,
+    oidc_authority: ?[]const u8 = null,
+    oidc_client_id: ?[]const u8 = null,
+    oidc_client_secret: ?[]const u8 = null,
 
     pub fn parse(args: []const []const u8) !Config {
         var result: Config = .{};
@@ -68,6 +79,8 @@ pub const Config = struct {
                 result.max_clients = std.fmt.parseInt(usize, value, 10) catch return error.InvalidValue;
             } else if (std.mem.eql(u8, arg, "--max-header")) {
                 result.max_header_bytes = try parseByteSize(value);
+            } else if (std.mem.eql(u8, arg, "--ui-auth")) {
+                result.ui_auth = std.meta.stringToEnum(UiAuth, value) orelse return error.InvalidUiAuth;
             } else return error.UnknownOption;
         }
         if (signal_storage_mask != 0) {
@@ -95,6 +108,18 @@ pub const Config = struct {
         if (self.http.port == self.otlp_http.port and std.mem.eql(u8, &self.http.host, &self.otlp_http.host)) return error.ListenerConflict;
     }
 
+    pub fn loadEnvironment(self: *Config, environ: *const std.process.Environ.Map) !void {
+        if (self.ui_auth != .oidc) return;
+        self.public_url = environ.get("PUBLIC_URL") orelse return error.MissingPublicUrl;
+        self.oidc_authority = environ.get("OIDC_AUTHORITY") orelse return error.MissingOidcAuthority;
+        self.oidc_client_id = environ.get("OIDC_CLIENT_ID") orelse return error.MissingOidcClientId;
+        if (self.public_url.?.len == 0) return error.MissingPublicUrl;
+        if (self.oidc_authority.?.len == 0) return error.MissingOidcAuthority;
+        if (self.oidc_client_id.?.len == 0) return error.MissingOidcClientId;
+        const secret = environ.get("OIDC_CLIENT_SECRET");
+        self.oidc_client_secret = if (secret != null and secret.?.len != 0) secret else null;
+    }
+
     pub fn storageBudget(self: Config) memory.StorageBudget {
         return .{ .logs = self.logs_memory_bytes, .traces = self.traces_memory_bytes, .metrics = self.metrics_memory_bytes };
     }
@@ -104,6 +129,7 @@ pub const Config = struct {
             .max_clients = self.max_clients,
             .max_header_bytes = self.max_header_bytes,
             .max_request_bytes = self.max_request_bytes,
+            .runtime_bytes = memory.runtime_capacity + @as(usize, if (self.ui_auth == .oidc) oidc_scratch_bytes else 0),
         });
     }
 };
@@ -207,4 +233,19 @@ test "storage below 512 KiB is rejected" {
 test "each explicit signal store has a practical minimum" {
     const args = [_][]const u8{ "monit", "--logs-memory", "385KiB", "--traces-memory", "64KiB", "--metrics-memory", "63KiB" };
     try std.testing.expectError(error.SignalStorageBudgetTooSmall, Config.parse(&args));
+}
+
+test "OIDC requires its startup configuration" {
+    const args = [_][]const u8{ "monit", "--ui-auth", "oidc" };
+    var config = try Config.parse(&args);
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+    try std.testing.expectError(error.MissingPublicUrl, config.loadEnvironment(&environ));
+    try environ.put("PUBLIC_URL", "https://monit.example");
+    try environ.put("OIDC_AUTHORITY", "https://id.example");
+    try environ.put("OIDC_CLIENT_ID", "monit");
+    try environ.put("OIDC_CLIENT_SECRET", "secret");
+    try config.loadEnvironment(&environ);
+    try std.testing.expectEqual(UiAuth.oidc, config.ui_auth);
+    try std.testing.expectEqualStrings("secret", config.oidc_client_secret.?);
 }

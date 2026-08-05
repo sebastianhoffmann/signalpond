@@ -14,6 +14,7 @@ const metric_rendering = @import("ui/metric_rendering.zig");
 const resource_rendering = @import("ui/resource_rendering.zig");
 const scope_rendering = @import("ui/scope_rendering.zig");
 const templates = @import("ui/templates.zig");
+const oidc = @import("ui/oidc.zig");
 const trace_rendering = @import("ui/trace_rendering.zig");
 const ui_requests = @import("ui/request_handling.zig");
 const build_options = @import("build_options");
@@ -157,6 +158,12 @@ pub const Server = struct {
         errdefer metrics_store.deinit();
         try templates.init(allocator, io);
         errdefer templates.deinit();
+        const runtime = layout.runtime.slice(heap);
+        const oidc_scratch = runtime[0..if (config.ui_auth == .oidc) config_mod.oidc_scratch_bytes else 0];
+        try oidc.init(io, config, oidc_scratch);
+        errdefer oidc.deinit();
+        layout.runtime.used = oidc_scratch.len;
+        layout.runtime.high_water = oidc_scratch.len;
 
         const ui_fd = try openListener(config.http);
         errdefer closeFd(ui_fd);
@@ -193,6 +200,7 @@ pub const Server = struct {
         }
         closeFd(self.ui_fd);
         closeFd(self.otlp_fd);
+        oidc.deinit();
         templates.deinit();
         self.logs_store.deinit();
         self.traces_store.deinit();

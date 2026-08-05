@@ -6,12 +6,13 @@ const memory = @import("memory.zig");
 const metrics = @import("metrics.zig");
 const server_mod = @import("server.zig");
 const scopes = @import("scopes.zig");
+const oidc = @import("ui/oidc.zig");
 const templates = @import("ui/templates.zig");
 const traces = @import("traces.zig");
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const config = config_mod.Config.parse(args) catch |err| switch (err) {
+    var config = config_mod.Config.parse(args) catch |err| switch (err) {
         error.HelpRequested => {
             printUsage(init.io);
             return;
@@ -21,6 +22,11 @@ pub fn main(init: std.process.Init) !void {
             printUsage(init.io);
             return err;
         },
+    };
+    config.loadEnvironment(init.environ_map) catch |err| {
+        std.debug.print("monit: invalid configuration: {t}\n", .{err});
+        printUsage(init.io);
+        return err;
     };
 
     const layout = try config.memoryLayout();
@@ -62,7 +68,13 @@ fn printUsage(io: std.Io) void {
             "  --max-request SIZE    maximum OTLP request body (default 4MiB)\n" ++
             "  --max-clients N       bounded connection slots (default 64)\n" ++
             "  --max-header SIZE     bytes per HTTP header buffer (default 16KiB)\n" ++
-            "  -h, --help            show this help\n",
+            "  --ui-auth MODE        UI authentication: none or oidc (default none)\n" ++
+            "  -h, --help            show this help\n\n" ++
+            "OIDC environment:\n" ++
+            "  PUBLIC_URL            external UI URL\n" ++
+            "  OIDC_AUTHORITY         OIDC issuer URL used for discovery\n" ++
+            "  OIDC_CLIENT_ID         OIDC client identifier\n" ++
+            "  OIDC_CLIENT_SECRET     optional confidential-client secret\n",
     ) catch return;
     writer.flush() catch {};
 }
@@ -77,4 +89,5 @@ test {
     _ = traces;
     _ = metrics;
     _ = scopes;
+    _ = oidc;
 }

@@ -55,6 +55,10 @@ compression. Monit does not accept chunked transfer encoding.
 The maximum request body size is 4 MiB by default. Use `--max-request` to
 change this limit.
 
+UI authentication is disabled by default. Monit can authenticate the UI with
+OpenID Connect. See [`AUTHENTICATION.md`](AUTHENTICATION.md) for configuration
+and behavior.
+
 Run this command to see all command-line options:
 
 ```sh

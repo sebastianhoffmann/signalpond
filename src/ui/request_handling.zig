@@ -5,6 +5,7 @@ const server_mod = @import("../server.zig");
 const storage_types = @import("../storage_types.zig");
 const log_rendering = @import("log_rendering.zig");
 const metric_rendering = @import("metric_rendering.zig");
+const oidc = @import("oidc.zig");
 const resource_rendering = @import("resource_rendering.zig");
 const scope_rendering = @import("scope_rendering.zig");
 const status_rendering = @import("status_rendering.zig");
@@ -18,6 +19,22 @@ pub fn handleHead(self: *server_mod.Server, index: usize, head: http1.Head, head
         self.discardInput(index, head_len, 0);
         self.preparePlain(index, "400 Bad Request", "request body not allowed\n", false, .close);
         return;
+    }
+    const auth = oidc.authenticate(head.target, head.cookie, self.outputBuffer(index)) catch |err| {
+        std.debug.print("OIDC request failed: {t}\n", .{err});
+        self.discardInput(index, head_len, 0);
+        self.preparePlain(index, "500 Internal Server Error", "authentication failed\n", false, .close);
+        return;
+    };
+    switch (auth) {
+        .allow => {},
+        .respond => |response| {
+            self.discardInput(index, head_len, 0);
+            if (response.head_len == 0 or response.total_len < response.head_len) return self.closeConnection(index);
+            const output = self.outputBuffer(index);
+            self.prepareRaw(index, output[0..response.head_len], output[response.head_len..response.total_len], .close);
+            return;
+        },
     }
     const send_body = head.method != .HEAD;
     if (head.method != .GET and head.method != .HEAD) {
