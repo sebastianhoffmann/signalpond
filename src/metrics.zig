@@ -364,16 +364,14 @@ pub fn beginPage(_: *const Store) RenderState {
     return .{};
 }
 
-pub fn renderPage(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
+pub fn renderPage(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
     var length: usize = 0;
     while (length < output.len and state.page_phase != .done) switch (state.page_phase) {
         .layout_before_main, .layout_after_main => {
-            try assets.ensureLayout();
-            if (!renderLayout(assets.layout.parts, state, output, &length)) break;
+            if (!renderLayout(try templates.getLayout(), state, output, &length)) break;
         },
         .metrics_before_loop, .metrics_after_loop => {
-            try assets.ensureMetrics();
-            if (!renderMetricsTemplate(assets.metrics.parts, state, output, &length)) break;
+            if (!renderMetricsTemplate(try templates.getMetricsPage(), state, output, &length)) break;
         },
         .records => {
             if (state.current == null) {
@@ -394,8 +392,7 @@ pub fn renderPage(store: *const Store, resource_registry: *const resources.Regis
                 state.item_part = 0;
                 state.source_index = 0;
             }
-            try assets.ensureMetricItem();
-            if (!try renderMetricItem(store, resource_registry, scope_registry, assets.metric_item.parts, state, output, &length)) break;
+            if (!try renderMetricItem(store, resource_registry, scope_registry, try templates.getMetricListItem(), state, output, &length)) break;
         },
         .gap => {
             if (!html.copyBytes(html.eviction_gap_before_record, &state.source_index, output, &length)) break;
@@ -417,7 +414,7 @@ pub fn beginUpdates(after_sequence: u64) UpdateRenderState {
     return .{ .after_sequence = after_sequence };
 }
 
-pub fn renderUpdates(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *UpdateRenderState, output: []u8) !struct { length: usize, done: bool } {
+pub fn renderUpdates(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, state: *UpdateRenderState, output: []u8) !struct { length: usize, done: bool } {
     var length: usize = 0;
     while (length < output.len and !state.done) {
         if (state.page.current == null) {
@@ -438,8 +435,7 @@ pub fn renderUpdates(store: *const Store, resource_registry: *const resources.Re
             state.page.item_part = 0;
             state.page.source_index = 0;
         }
-        try assets.ensureMetricItem();
-        if (!try renderMetricItem(store, resource_registry, scope_registry, assets.metric_item.parts, &state.page, output, &length)) break;
+        if (!try renderMetricItem(store, resource_registry, scope_registry, try templates.getMetricListItem(), &state.page, output, &length)) break;
         if (state.page.page_phase == .gap) state.done = true;
     }
     return .{ .length = length, .done = state.done };
@@ -564,12 +560,11 @@ pub fn beginDetail(store: *const Store, key: [16]u8) ?DetailRenderState {
     return .{ .series = series.handle, .next = series.descriptor.latest_point };
 }
 
-pub fn renderDetail(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *DetailRenderState, output: []u8) !struct { length: usize, done: bool } {
+pub fn renderDetail(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, state: *DetailRenderState, output: []u8) !struct { length: usize, done: bool } {
     var length: usize = 0;
     while (length < output.len and state.phase != .done) switch (state.phase) {
         .template => {
-            try assets.ensureMetricDetail();
-            if (!try renderDetailTemplate(store, resource_registry, scope_registry, assets.metric_detail.parts, state, output, &length)) break;
+            if (!try renderDetailTemplate(store, resource_registry, scope_registry, try templates.getMetricDetail(), state, output, &length)) break;
         },
         .points => {
             if (state.current == null) {
@@ -596,8 +591,7 @@ pub fn renderDetail(store: *const Store, resource_registry: *const resources.Reg
                 state.point_data_current = 0;
                 state.point_data_value_index = 0;
             }
-            try assets.ensureMetricDetailPoint();
-            if (!try renderDetailPoint(store, assets.metric_detail_point.parts, state, output, &length)) break;
+            if (!try renderDetailPoint(store, try templates.getMetricDetailPoint(), state, output, &length)) break;
         },
         .done => unreachable,
     };
@@ -1049,14 +1043,14 @@ test "metric page renders preprocessed layout and point template" {
     second.timestamp = 30;
     _ = try store.insert(second);
 
-    var assets = try templates.Assets.init(std.testing.allocator, std.testing.io);
-    defer assets.deinit();
+    try templates.init(std.testing.allocator, std.testing.io);
+    defer templates.deinit();
     var state = beginPage(&store);
     var complete: [16 * 1024]u8 = undefined;
     var complete_len: usize = 0;
     var chunk: [127]u8 = undefined;
     while (true) {
-        const result = try renderPage(&store, &registries.resources, &registries.scopes, &assets, &state, &chunk);
+        const result = try renderPage(&store, &registries.resources, &registries.scopes, &state, &chunk);
         @memcpy(complete[complete_len..][0..result.length], chunk[0..result.length]);
         complete_len += result.length;
         if (result.done) break;
@@ -1079,7 +1073,7 @@ test "metric page renders preprocessed layout and point template" {
     var update_complete: [4096]u8 = undefined;
     var update_length: usize = 0;
     while (true) {
-        const result = try renderUpdates(&store, &registries.resources, &registries.scopes, &assets, &updates, &chunk);
+        const result = try renderUpdates(&store, &registries.resources, &registries.scopes, &updates, &chunk);
         @memcpy(update_complete[update_length..][0..result.length], chunk[0..result.length]);
         update_length += result.length;
         if (result.done) break;
@@ -1089,7 +1083,7 @@ test "metric page renders preprocessed layout and point template" {
     try std.testing.expect(std.mem.indexOf(u8, update_rendered, "data-sequence=\"2\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, update_rendered, "<title>") == null);
     var no_updates = beginUpdates(store.newestSequence());
-    const empty = try renderUpdates(&store, &registries.resources, &registries.scopes, &assets, &no_updates, &chunk);
+    const empty = try renderUpdates(&store, &registries.resources, &registries.scopes, &no_updates, &chunk);
     try std.testing.expect(empty.done);
     try std.testing.expectEqual(@as(usize, 0), empty.length);
 }
@@ -1122,14 +1116,14 @@ test "metric detail streams one series and its retained points" {
     const latest = try store.insert(second);
     const key = store.get(latest).?.descriptor.series_key;
 
-    var assets = try templates.Assets.init(std.testing.allocator, std.testing.io);
-    defer assets.deinit();
+    try templates.init(std.testing.allocator, std.testing.io);
+    defer templates.deinit();
     var state = beginDetail(&store, key).?;
     var complete: [16 * 1024]u8 = undefined;
     var complete_length: usize = 0;
     var chunk: [109]u8 = undefined;
     while (true) {
-        const result = try renderDetail(&store, &registries.resources, &registries.scopes, &assets, &state, &chunk);
+        const result = try renderDetail(&store, &registries.resources, &registries.scopes, &state, &chunk);
         @memcpy(complete[complete_length..][0..result.length], chunk[0..result.length]);
         complete_length += result.length;
         if (result.done) break;

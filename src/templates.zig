@@ -1,9 +1,9 @@
 const std = @import("std");
 const build_options = @import("build_options");
-
-const linux = std.os.linux;
-const posix = std.posix;
-const max_asset_bytes = 4 * 1024 * 1024;
+const provider = if (build_options.development_assets)
+    @import("templates_dev.zig")
+else
+    @import("templates_release.zig");
 
 pub const LayoutPart = union(enum) {
     blob: []const u8,
@@ -225,523 +225,6 @@ pub const StatusPart = union(enum) {
     rejected_requests,
 };
 
-fn Template(comptime Part: type) type {
-    return struct {
-        source: []u8 = &.{},
-        parts: []Part = &.{},
-        dirty: bool = true,
-
-        fn replace(self: *@This(), allocator: std.mem.Allocator, source: []u8, parts: []Part) void {
-            self.release(allocator);
-            self.source = source;
-            self.parts = parts;
-            self.dirty = false;
-        }
-
-        fn release(self: *@This(), allocator: std.mem.Allocator) void {
-            if (self.parts.len != 0) allocator.free(self.parts);
-            if (self.source.len != 0) allocator.free(self.source);
-            self.source = &.{};
-            self.parts = &.{};
-        }
-    };
-}
-
-const BlobAsset = struct {
-    bytes: []u8 = &.{},
-    dirty: bool = true,
-
-    fn replace(self: *BlobAsset, allocator: std.mem.Allocator, bytes: []u8) void {
-        if (self.bytes.len != 0) allocator.free(self.bytes);
-        self.bytes = bytes;
-        self.dirty = false;
-    }
-
-    fn release(self: *BlobAsset, allocator: std.mem.Allocator) void {
-        if (self.bytes.len != 0) allocator.free(self.bytes);
-        self.* = .{};
-    }
-};
-
-pub const Assets = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    layout: Template(LayoutPart) = .{},
-    traces: Template(TracesPart) = .{},
-    trace_item: Template(TraceItemPart) = .{},
-    trace_detail: Template(TraceDetailPart) = .{},
-    trace_detail_span: Template(TraceItemPart) = .{},
-    resource_detail: Template(ResourceDetailPart) = .{},
-    scope_detail: Template(ScopeDetailPart) = .{},
-    logs: Template(LogsPart) = .{},
-    log_item: Template(LogItemPart) = .{},
-    log_detail: Template(LogItemPart) = .{},
-    metrics: Template(MetricsPart) = .{},
-    metric_item: Template(MetricItemPart) = .{},
-    metric_detail: Template(MetricDetailPart) = .{},
-    metric_detail_point: Template(MetricDetailPointPart) = .{},
-    status: Template(StatusPart) = .{},
-    css: BlobAsset = .{},
-    js: BlobAsset = .{},
-    generation: u64 = 1,
-    inotify_fd: posix.fd_t = -1,
-
-    pub fn init(allocator: std.mem.Allocator, io: std.Io) !Assets {
-        var result: Assets = .{ .allocator = allocator, .io = io };
-        errdefer result.deinit();
-        if (build_options.development_assets) {
-            result.inotify_fd = try openInotify(allocator);
-        } else {
-            try result.ensureLayout();
-            try result.ensureTraces();
-            try result.ensureTraceItem();
-            try result.ensureTraceDetail();
-            try result.ensureTraceDetailSpan();
-            try result.ensureResourceDetail();
-            try result.ensureScopeDetail();
-            try result.ensureLogs();
-            try result.ensureLogItem();
-            try result.ensureLogDetail();
-            try result.ensureMetrics();
-            try result.ensureMetricItem();
-            try result.ensureMetricDetail();
-            try result.ensureMetricDetailPoint();
-            try result.ensureStatus();
-            _ = try result.ensureCss();
-            _ = try result.ensureJs();
-        }
-        return result;
-    }
-
-    pub fn deinit(self: *Assets) void {
-        if (self.inotify_fd >= 0) _ = linux.close(self.inotify_fd);
-        self.layout.release(self.allocator);
-        self.traces.release(self.allocator);
-        self.trace_item.release(self.allocator);
-        self.trace_detail.release(self.allocator);
-        self.trace_detail_span.release(self.allocator);
-        self.resource_detail.release(self.allocator);
-        self.scope_detail.release(self.allocator);
-        self.logs.release(self.allocator);
-        self.log_item.release(self.allocator);
-        self.log_detail.release(self.allocator);
-        self.metrics.release(self.allocator);
-        self.metric_item.release(self.allocator);
-        self.metric_detail.release(self.allocator);
-        self.metric_detail_point.release(self.allocator);
-        self.status.release(self.allocator);
-        self.css.release(self.allocator);
-        self.js.release(self.allocator);
-        self.* = undefined;
-    }
-
-    pub fn watcherFd(self: *const Assets) posix.fd_t {
-        return self.inotify_fd;
-    }
-
-    pub fn processInotify(self: *Assets) void {
-        if (!build_options.development_assets or self.inotify_fd < 0) return;
-        var buffer: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
-        while (true) {
-            const length = posix.read(self.inotify_fd, &buffer) catch |err| switch (err) {
-                error.WouldBlock => return,
-                else => return,
-            };
-            if (length == 0) return;
-            var offset: usize = 0;
-            while (offset + @sizeOf(linux.inotify_event) <= length) {
-                const event: *const linux.inotify_event = @ptrCast(@alignCast(buffer[offset..].ptr));
-                const event_length = @sizeOf(linux.inotify_event) + event.len;
-                if (event_length > length - offset) return;
-                if ((event.mask & linux.IN.Q_OVERFLOW) != 0) {
-                    self.layout.dirty = true;
-                    self.traces.dirty = true;
-                    self.trace_item.dirty = true;
-                    self.trace_detail.dirty = true;
-                    self.trace_detail_span.dirty = true;
-                    self.resource_detail.dirty = true;
-                    self.scope_detail.dirty = true;
-                    self.logs.dirty = true;
-                    self.log_item.dirty = true;
-                    self.log_detail.dirty = true;
-                    self.metrics.dirty = true;
-                    self.metric_item.dirty = true;
-                    self.metric_detail.dirty = true;
-                    self.metric_detail_point.dirty = true;
-                    self.status.dirty = true;
-                    self.css.dirty = true;
-                    self.js.dirty = true;
-                    self.generation +%= 1;
-                } else if (event.getName()) |name| {
-                    self.markDirty(name);
-                }
-                offset += event_length;
-            }
-        }
-    }
-
-    pub fn ensureLayout(self: *Assets) !void {
-        if (!self.layout.dirty) return;
-        self.layout.dirty = false;
-        const source = self.load("layout.html", build_options.layout_html) catch |err| {
-            if (self.layout.parts.len == 0) return err;
-            reportReloadFailure("layout.html", err);
-            return;
-        };
-        const parts = parseLayout(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.layout.parts.len == 0) return err;
-            reportReloadFailure("layout.html", err);
-            return;
-        };
-        self.layout.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureTraces(self: *Assets) !void {
-        if (!self.traces.dirty) return;
-        self.traces.dirty = false;
-        const source = self.load("traces.html", build_options.traces_html) catch |err| {
-            if (self.traces.parts.len == 0) return err;
-            reportReloadFailure("traces.html", err);
-            return;
-        };
-        const parts = parseTraces(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.traces.parts.len == 0) return err;
-            reportReloadFailure("traces.html", err);
-            return;
-        };
-        self.traces.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureTraceItem(self: *Assets) !void {
-        if (!self.trace_item.dirty) return;
-        self.trace_item.dirty = false;
-        const source = self.load("trace_list_item.html", build_options.trace_list_item_html) catch |err| {
-            if (self.trace_item.parts.len == 0) return err;
-            reportReloadFailure("trace_list_item.html", err);
-            return;
-        };
-        const parts = parseTraceItem(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.trace_item.parts.len == 0) return err;
-            reportReloadFailure("trace_list_item.html", err);
-            return;
-        };
-        self.trace_item.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureTraceDetail(self: *Assets) !void {
-        if (!self.trace_detail.dirty) return;
-        self.trace_detail.dirty = false;
-        const source = self.load("trace_detail.html", build_options.trace_detail_html) catch |err| {
-            if (self.trace_detail.parts.len == 0) return err;
-            reportReloadFailure("trace_detail.html", err);
-            return;
-        };
-        const parts = parseTraceDetail(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.trace_detail.parts.len == 0) return err;
-            reportReloadFailure("trace_detail.html", err);
-            return;
-        };
-        self.trace_detail.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureTraceDetailSpan(self: *Assets) !void {
-        if (!self.trace_detail_span.dirty) return;
-        self.trace_detail_span.dirty = false;
-        const source = self.load("trace_detail_span.html", build_options.trace_detail_span_html) catch |err| {
-            if (self.trace_detail_span.parts.len == 0) return err;
-            reportReloadFailure("trace_detail_span.html", err);
-            return;
-        };
-        const parts = parseTraceItem(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.trace_detail_span.parts.len == 0) return err;
-            reportReloadFailure("trace_detail_span.html", err);
-            return;
-        };
-        self.trace_detail_span.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureResourceDetail(self: *Assets) !void {
-        if (!self.resource_detail.dirty) return;
-        self.resource_detail.dirty = false;
-        const source = self.load("resource_detail.html", build_options.resource_detail_html) catch |err| {
-            if (self.resource_detail.parts.len == 0) return err;
-            reportReloadFailure("resource_detail.html", err);
-            return;
-        };
-        const parts = parseResourceDetail(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.resource_detail.parts.len == 0) return err;
-            reportReloadFailure("resource_detail.html", err);
-            return;
-        };
-        self.resource_detail.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureScopeDetail(self: *Assets) !void {
-        if (!self.scope_detail.dirty) return;
-        self.scope_detail.dirty = false;
-        const source = self.load("scope_detail.html", build_options.scope_detail_html) catch |err| {
-            if (self.scope_detail.parts.len == 0) return err;
-            reportReloadFailure("scope_detail.html", err);
-            return;
-        };
-        const parts = parseScopeDetail(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.scope_detail.parts.len == 0) return err;
-            reportReloadFailure("scope_detail.html", err);
-            return;
-        };
-        self.scope_detail.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureLogs(self: *Assets) !void {
-        if (!self.logs.dirty) return;
-        self.logs.dirty = false;
-        const source = self.load("logs.html", build_options.logs_html) catch |err| {
-            if (self.logs.parts.len == 0) return err;
-            reportReloadFailure("logs.html", err);
-            return;
-        };
-        const parts = parseLogs(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.logs.parts.len == 0) return err;
-            reportReloadFailure("logs.html", err);
-            return;
-        };
-        self.logs.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureLogItem(self: *Assets) !void {
-        if (!self.log_item.dirty) return;
-        self.log_item.dirty = false;
-        const source = self.load("log_list_item.html", build_options.log_list_item_html) catch |err| {
-            if (self.log_item.parts.len == 0) return err;
-            reportReloadFailure("log_list_item.html", err);
-            return;
-        };
-        const parts = parseLogItem(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.log_item.parts.len == 0) return err;
-            reportReloadFailure("log_list_item.html", err);
-            return;
-        };
-        self.log_item.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureLogDetail(self: *Assets) !void {
-        if (!self.log_detail.dirty) return;
-        self.log_detail.dirty = false;
-        const source = self.load("log_detail.html", build_options.log_detail_html) catch |err| {
-            if (self.log_detail.parts.len == 0) return err;
-            reportReloadFailure("log_detail.html", err);
-            return;
-        };
-        const parts = parseLogItem(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.log_detail.parts.len == 0) return err;
-            reportReloadFailure("log_detail.html", err);
-            return;
-        };
-        self.log_detail.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureMetrics(self: *Assets) !void {
-        if (!self.metrics.dirty) return;
-        self.metrics.dirty = false;
-        const source = self.load("metrics.html", build_options.metrics_html) catch |err| {
-            if (self.metrics.parts.len == 0) return err;
-            reportReloadFailure("metrics.html", err);
-            return;
-        };
-        const parts = parseMetrics(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.metrics.parts.len == 0) return err;
-            reportReloadFailure("metrics.html", err);
-            return;
-        };
-        self.metrics.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureMetricItem(self: *Assets) !void {
-        if (!self.metric_item.dirty) return;
-        self.metric_item.dirty = false;
-        const source = self.load("metric_list_item.html", build_options.metric_list_item_html) catch |err| {
-            if (self.metric_item.parts.len == 0) return err;
-            reportReloadFailure("metric_list_item.html", err);
-            return;
-        };
-        const parts = parseMetricItem(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.metric_item.parts.len == 0) return err;
-            reportReloadFailure("metric_list_item.html", err);
-            return;
-        };
-        self.metric_item.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureMetricDetail(self: *Assets) !void {
-        if (!self.metric_detail.dirty) return;
-        self.metric_detail.dirty = false;
-        const source = self.load("metric_detail.html", build_options.metric_detail_html) catch |err| {
-            if (self.metric_detail.parts.len == 0) return err;
-            reportReloadFailure("metric_detail.html", err);
-            return;
-        };
-        const parts = parseMetricDetail(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.metric_detail.parts.len == 0) return err;
-            reportReloadFailure("metric_detail.html", err);
-            return;
-        };
-        self.metric_detail.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureMetricDetailPoint(self: *Assets) !void {
-        if (!self.metric_detail_point.dirty) return;
-        self.metric_detail_point.dirty = false;
-        const source = self.load("metric_detail_point.html", build_options.metric_detail_point_html) catch |err| {
-            if (self.metric_detail_point.parts.len == 0) return err;
-            reportReloadFailure("metric_detail_point.html", err);
-            return;
-        };
-        const parts = parseMetricDetailPoint(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.metric_detail_point.parts.len == 0) return err;
-            reportReloadFailure("metric_detail_point.html", err);
-            return;
-        };
-        self.metric_detail_point.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureStatus(self: *Assets) !void {
-        if (!self.status.dirty) return;
-        self.status.dirty = false;
-        const source = self.load("status.html", build_options.status_html) catch |err| {
-            if (self.status.parts.len == 0) return err;
-            reportReloadFailure("status.html", err);
-            return;
-        };
-        const parts = parseStatus(self.allocator, source) catch |err| {
-            self.allocator.free(source);
-            if (self.status.parts.len == 0) return err;
-            reportReloadFailure("status.html", err);
-            return;
-        };
-        self.status.replace(self.allocator, source, parts);
-    }
-
-    pub fn ensureCss(self: *Assets) ![]const u8 {
-        if (self.css.dirty) {
-            self.css.dirty = false;
-            const bytes = self.load("app.css", build_options.app_css) catch |err| {
-                if (self.css.bytes.len == 0) return err;
-                reportReloadFailure("app.css", err);
-                return self.css.bytes;
-            };
-            self.css.replace(self.allocator, bytes);
-        }
-        return self.css.bytes;
-    }
-
-    pub fn ensureJs(self: *Assets) ![]const u8 {
-        if (self.js.dirty) {
-            self.js.dirty = false;
-            const bytes = self.load("app.js", build_options.app_js) catch |err| {
-                if (self.js.bytes.len == 0) return err;
-                reportReloadFailure("app.js", err);
-                return self.js.bytes;
-            };
-            self.js.replace(self.allocator, bytes);
-        }
-        return self.js.bytes;
-    }
-
-    fn load(self: *Assets, file_name: []const u8, embedded: []const u8) ![]u8 {
-        if (!build_options.development_assets) return self.allocator.dupe(u8, embedded);
-        const path = try std.fs.path.join(self.allocator, &.{ build_options.asset_directory, file_name });
-        defer self.allocator.free(path);
-        return std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(max_asset_bytes));
-    }
-
-    fn markDirty(self: *Assets, name: []const u8) void {
-        const matched = if (std.mem.eql(u8, name, "layout.html")) blk: {
-            self.layout.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "traces.html")) blk: {
-            self.traces.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "trace_list_item.html")) blk: {
-            self.trace_item.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "trace_detail.html")) blk: {
-            self.trace_detail.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "trace_detail_span.html")) blk: {
-            self.trace_detail_span.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "resource_detail.html")) blk: {
-            self.resource_detail.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "scope_detail.html")) blk: {
-            self.scope_detail.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "logs.html")) blk: {
-            self.logs.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "log_list_item.html")) blk: {
-            self.log_item.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "log_detail.html")) blk: {
-            self.log_detail.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "metrics.html")) blk: {
-            self.metrics.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "metric_list_item.html")) blk: {
-            self.metric_item.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "metric_detail.html")) blk: {
-            self.metric_detail.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "metric_detail_point.html")) blk: {
-            self.metric_detail_point.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "status.html")) blk: {
-            self.status.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "app.css")) blk: {
-            self.css.dirty = true;
-            break :blk true;
-        } else if (std.mem.eql(u8, name, "app.js")) blk: {
-            self.js.dirty = true;
-            break :blk true;
-        } else false;
-        if (matched) self.generation +%= 1;
-    }
-};
-
-fn reportReloadFailure(file_name: []const u8, err: anyerror) void {
-    std.debug.print("asset reload failed for {s}: {t}; keeping previous contents\n", .{ file_name, err });
-}
-
-fn openInotify(allocator: std.mem.Allocator) !posix.fd_t {
-    const init_result = linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
-    if (linux.errno(init_result) != .SUCCESS) return error.InotifyInitFailed;
-    const fd: posix.fd_t = @intCast(init_result);
-    errdefer _ = linux.close(fd);
-    const directory = try std.fmt.allocPrintSentinel(allocator, "{s}", .{build_options.asset_directory}, 0);
-    defer allocator.free(directory);
-    const mask = linux.IN.CLOSE_WRITE | linux.IN.MOVED_TO | linux.IN.CREATE | linux.IN.DELETE;
-    const watch_result = linux.inotify_add_watch(fd, directory.ptr, mask);
-    if (linux.errno(watch_result) != .SUCCESS) return error.InotifyWatchFailed;
-    return fd;
-}
-
 fn Slot(comptime Part: type) type {
     return struct { name: []const u8, part: Part };
 }
@@ -765,7 +248,7 @@ fn parseParts(comptime Part: type, allocator: std.mem.Allocator, source: []const
     return parts.toOwnedSlice();
 }
 
-fn parseLayout(allocator: std.mem.Allocator, source: []const u8) ![]LayoutPart {
+pub fn parseLayout(allocator: std.mem.Allocator, source: []const u8) ![]LayoutPart {
     const parts = try parseParts(LayoutPart, allocator, source, &.{
         .{ .name = "TITLE", .part = .title },
         .{ .name = "MAIN", .part = .main },
@@ -780,7 +263,7 @@ fn parseLayout(allocator: std.mem.Allocator, source: []const u8) ![]LayoutPart {
     return parts;
 }
 
-fn parseTraces(allocator: std.mem.Allocator, source: []const u8) ![]TracesPart {
+pub fn parseTraces(allocator: std.mem.Allocator, source: []const u8) ![]TracesPart {
     const parts = try parseParts(TracesPart, allocator, source, &.{
         .{ .name = "TRACE_LOOP", .part = .trace_loop },
     });
@@ -794,7 +277,7 @@ fn parseTraces(allocator: std.mem.Allocator, source: []const u8) ![]TracesPart {
     return parts;
 }
 
-fn parseTraceDetail(allocator: std.mem.Allocator, source: []const u8) ![]TraceDetailPart {
+pub fn parseTraceDetail(allocator: std.mem.Allocator, source: []const u8) ![]TraceDetailPart {
     const parts = try parseParts(TraceDetailPart, allocator, source, &.{
         .{ .name = "SPAN_LOOP", .part = .span_loop },
     });
@@ -808,7 +291,7 @@ fn parseTraceDetail(allocator: std.mem.Allocator, source: []const u8) ![]TraceDe
     return parts;
 }
 
-fn parseTraceItem(allocator: std.mem.Allocator, source: []const u8) ![]TraceItemPart {
+pub fn parseTraceItem(allocator: std.mem.Allocator, source: []const u8) ![]TraceItemPart {
     return parseParts(TraceItemPart, allocator, source, &.{
         .{ .name = "SEQUENCE", .part = .sequence },
         .{ .name = "NAME", .part = .name },
@@ -838,7 +321,7 @@ fn parseTraceItem(allocator: std.mem.Allocator, source: []const u8) ![]TraceItem
     });
 }
 
-fn parseResourceDetail(allocator: std.mem.Allocator, source: []const u8) ![]ResourceDetailPart {
+pub fn parseResourceDetail(allocator: std.mem.Allocator, source: []const u8) ![]ResourceDetailPart {
     return parseParts(ResourceDetailPart, allocator, source, &.{
         .{ .name = "RESOURCE_ID", .part = .resource_id },
         .{ .name = "SERVICE_NAMESPACE", .part = .service_namespace },
@@ -849,7 +332,7 @@ fn parseResourceDetail(allocator: std.mem.Allocator, source: []const u8) ![]Reso
     });
 }
 
-fn parseScopeDetail(allocator: std.mem.Allocator, source: []const u8) ![]ScopeDetailPart {
+pub fn parseScopeDetail(allocator: std.mem.Allocator, source: []const u8) ![]ScopeDetailPart {
     return parseParts(ScopeDetailPart, allocator, source, &.{
         .{ .name = "SCOPE_ID", .part = .scope_id },
         .{ .name = "SCOPE_NAME", .part = .scope_name },
@@ -859,7 +342,7 @@ fn parseScopeDetail(allocator: std.mem.Allocator, source: []const u8) ![]ScopeDe
     });
 }
 
-fn parseLogs(allocator: std.mem.Allocator, source: []const u8) ![]LogsPart {
+pub fn parseLogs(allocator: std.mem.Allocator, source: []const u8) ![]LogsPart {
     const parts = try parseParts(LogsPart, allocator, source, &.{
         .{ .name = "LOG_LOOP", .part = .log_loop },
     });
@@ -873,7 +356,7 @@ fn parseLogs(allocator: std.mem.Allocator, source: []const u8) ![]LogsPart {
     return parts;
 }
 
-fn parseLogItem(allocator: std.mem.Allocator, source: []const u8) ![]LogItemPart {
+pub fn parseLogItem(allocator: std.mem.Allocator, source: []const u8) ![]LogItemPart {
     return parseParts(LogItemPart, allocator, source, &.{
         .{ .name = "SEQUENCE", .part = .sequence },
         .{ .name = "BODY", .part = .body },
@@ -893,7 +376,7 @@ fn parseLogItem(allocator: std.mem.Allocator, source: []const u8) ![]LogItemPart
     });
 }
 
-fn parseMetrics(allocator: std.mem.Allocator, source: []const u8) ![]MetricsPart {
+pub fn parseMetrics(allocator: std.mem.Allocator, source: []const u8) ![]MetricsPart {
     const parts = try parseParts(MetricsPart, allocator, source, &.{
         .{ .name = "METRIC_LOOP", .part = .metric_loop },
     });
@@ -907,7 +390,7 @@ fn parseMetrics(allocator: std.mem.Allocator, source: []const u8) ![]MetricsPart
     return parts;
 }
 
-fn parseMetricItem(allocator: std.mem.Allocator, source: []const u8) ![]MetricItemPart {
+pub fn parseMetricItem(allocator: std.mem.Allocator, source: []const u8) ![]MetricItemPart {
     return parseParts(MetricItemPart, allocator, source, &.{
         .{ .name = "SERIES_SLOT", .part = .series_slot },
         .{ .name = "SEQUENCE", .part = .sequence },
@@ -931,7 +414,7 @@ fn parseMetricItem(allocator: std.mem.Allocator, source: []const u8) ![]MetricIt
     });
 }
 
-fn parseMetricDetail(allocator: std.mem.Allocator, source: []const u8) ![]MetricDetailPart {
+pub fn parseMetricDetail(allocator: std.mem.Allocator, source: []const u8) ![]MetricDetailPart {
     const parts = try parseParts(MetricDetailPart, allocator, source, &.{
         .{ .name = "NAME", .part = .name },
         .{ .name = "DESCRIPTION", .part = .description },
@@ -959,7 +442,7 @@ fn parseMetricDetail(allocator: std.mem.Allocator, source: []const u8) ![]Metric
     return parts;
 }
 
-fn parseMetricDetailPoint(allocator: std.mem.Allocator, source: []const u8) ![]MetricDetailPointPart {
+pub fn parseMetricDetailPoint(allocator: std.mem.Allocator, source: []const u8) ![]MetricDetailPointPart {
     return parseParts(MetricDetailPointPart, allocator, source, &.{
         .{ .name = "SEQUENCE", .part = .sequence },
         .{ .name = "TIMESTAMP", .part = .timestamp },
@@ -969,7 +452,7 @@ fn parseMetricDetailPoint(allocator: std.mem.Allocator, source: []const u8) ![]M
     });
 }
 
-fn parseStatus(allocator: std.mem.Allocator, source: []const u8) ![]StatusPart {
+pub fn parseStatus(allocator: std.mem.Allocator, source: []const u8) ![]StatusPart {
     return parseParts(StatusPart, allocator, source, &.{
         .{ .name = "BUILD_VERSION", .part = .build_version },                         .{ .name = "ZIG_VERSION", .part = .zig_version },
         .{ .name = "UPTIME_MS", .part = .uptime_ms },                                 .{ .name = "TOTAL_MEMORY_BYTES", .part = .total_memory_bytes },
@@ -1025,54 +508,90 @@ test "template preprocessing rejects unknown placeholders" {
     try std.testing.expectError(error.UnknownPlaceholder, parseLayout(std.testing.allocator, "##WAT####MAIN##"));
 }
 
-test "known inotify names dirty only their file and invalidate asset responses" {
-    var assets: Assets = .{ .allocator = std.testing.allocator, .io = std.testing.io };
-    defer assets.deinit();
-    assets.layout.dirty = false;
-    assets.traces.dirty = false;
-    assets.trace_item.dirty = false;
-    assets.trace_detail.dirty = false;
-    assets.trace_detail_span.dirty = false;
-    assets.resource_detail.dirty = false;
-    assets.logs.dirty = false;
-    assets.log_item.dirty = false;
-    assets.metrics.dirty = false;
-    assets.metric_item.dirty = false;
-    assets.status.dirty = false;
-    assets.css.dirty = false;
-    assets.js.dirty = false;
-    const generation = assets.generation;
-    assets.markDirty("traces.html");
-    try std.testing.expect(assets.traces.dirty);
-    try std.testing.expect(!assets.layout.dirty);
-    try std.testing.expectEqual(generation +% 1, assets.generation);
-    assets.markDirty("status.html");
-    try std.testing.expect(assets.status.dirty);
-    try std.testing.expectEqual(generation +% 2, assets.generation);
-    assets.markDirty("trace_detail.html");
-    try std.testing.expect(assets.trace_detail.dirty);
-    try std.testing.expectEqual(generation +% 3, assets.generation);
-    assets.markDirty("trace_detail_span.html");
-    try std.testing.expect(assets.trace_detail_span.dirty);
-    try std.testing.expectEqual(generation +% 4, assets.generation);
-    assets.markDirty("resource_detail.html");
-    try std.testing.expect(assets.resource_detail.dirty);
-    try std.testing.expectEqual(generation +% 5, assets.generation);
-    assets.markDirty("logs.html");
-    try std.testing.expect(assets.logs.dirty);
-    try std.testing.expectEqual(generation +% 6, assets.generation);
-    assets.markDirty("log_list_item.html");
-    try std.testing.expect(assets.log_item.dirty);
-    try std.testing.expectEqual(generation +% 7, assets.generation);
-    assets.markDirty("metrics.html");
-    try std.testing.expect(assets.metrics.dirty);
-    try std.testing.expectEqual(generation +% 8, assets.generation);
-    assets.markDirty("metric_list_item.html");
-    try std.testing.expect(assets.metric_item.dirty);
-    try std.testing.expectEqual(generation +% 9, assets.generation);
-    assets.markDirty("app.js");
-    try std.testing.expect(assets.js.dirty);
-    try std.testing.expectEqual(generation +% 10, assets.generation);
-    assets.markDirty("unrelated.txt");
-    try std.testing.expectEqual(generation +% 10, assets.generation);
+pub fn init(allocator: std.mem.Allocator, io: std.Io) !void {
+    try provider.init(allocator, io);
+}
+
+pub fn deinit() void {
+    provider.deinit();
+}
+
+pub fn getLayout() ![]const LayoutPart {
+    return provider.getLayout();
+}
+
+pub fn getTracesPage() ![]const TracesPart {
+    return provider.getTracesPage();
+}
+
+pub fn getTraceListItem() ![]const TraceItemPart {
+    return provider.getTraceListItem();
+}
+
+pub fn getTraceDetail() ![]const TraceDetailPart {
+    return provider.getTraceDetail();
+}
+
+pub fn getTraceDetailSpan() ![]const TraceItemPart {
+    return provider.getTraceDetailSpan();
+}
+
+pub fn getResourceDetail() ![]const ResourceDetailPart {
+    return provider.getResourceDetail();
+}
+
+pub fn getScopeDetail() ![]const ScopeDetailPart {
+    return provider.getScopeDetail();
+}
+
+pub fn getLogsPage() ![]const LogsPart {
+    return provider.getLogsPage();
+}
+
+pub fn getLogListItem() ![]const LogItemPart {
+    return provider.getLogListItem();
+}
+
+pub fn getLogDetail() ![]const LogItemPart {
+    return provider.getLogDetail();
+}
+
+pub fn getMetricsPage() ![]const MetricsPart {
+    return provider.getMetricsPage();
+}
+
+pub fn getMetricListItem() ![]const MetricItemPart {
+    return provider.getMetricListItem();
+}
+
+pub fn getMetricDetail() ![]const MetricDetailPart {
+    return provider.getMetricDetail();
+}
+
+pub fn getMetricDetailPoint() ![]const MetricDetailPointPart {
+    return provider.getMetricDetailPoint();
+}
+
+pub fn getStatus() ![]const StatusPart {
+    return provider.getStatus();
+}
+
+pub fn getCss() ![]const u8 {
+    return provider.getCss();
+}
+
+pub fn getJs() ![]const u8 {
+    return provider.getJs();
+}
+
+pub fn watcherFd() std.posix.fd_t {
+    return provider.watcherFd();
+}
+
+pub fn processEvents() void {
+    provider.processEvents();
+}
+
+pub fn generation() u64 {
+    return provider.generation();
 }

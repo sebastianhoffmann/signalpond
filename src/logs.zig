@@ -282,16 +282,14 @@ pub fn beginPage(store: *const Store) RenderState {
     return .{ .next = store.newestHandle() };
 }
 
-pub fn renderPage(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
+pub fn renderPage(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
     var length: usize = 0;
     while (length < output.len and state.page_phase != .done) switch (state.page_phase) {
         .layout_before_main, .layout_after_main => {
-            try assets.ensureLayout();
-            if (!renderLayout(assets.layout.parts, state, output, &length)) break;
+            if (!renderLayout(try templates.getLayout(), state, output, &length)) break;
         },
         .logs_before_loop, .logs_after_loop => {
-            try assets.ensureLogs();
-            if (!renderLogsTemplate(assets.logs.parts, state, output, &length)) break;
+            if (!renderLogsTemplate(try templates.getLogsPage(), state, output, &length)) break;
         },
         .records => {
             if (state.current == null) {
@@ -308,8 +306,7 @@ pub fn renderPage(store: *const Store, resource_registry: *const resources.Regis
                 state.item_part = 0;
                 state.source_index = 0;
             }
-            try assets.ensureLogItem();
-            if (!try renderLogItem(store, resource_registry, scope_registry, assets.log_item.parts, state, output, &length)) break;
+            if (!try renderLogItem(store, resource_registry, scope_registry, try templates.getLogListItem(), state, output, &length)) break;
         },
         .gap => {
             if (!html.copyBytes(html.eviction_gap_before_record, &state.source_index, output, &length)) break;
@@ -335,7 +332,7 @@ pub fn beginUpdates(store: *const Store, after_sequence: u64) UpdateRenderState 
     };
 }
 
-pub fn renderUpdates(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *UpdateRenderState, output: []u8) !struct { length: usize, done: bool } {
+pub fn renderUpdates(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, state: *UpdateRenderState, output: []u8) !struct { length: usize, done: bool } {
     var length: usize = 0;
     while (length < output.len and !state.done) {
         if (state.page.current == null) {
@@ -356,8 +353,7 @@ pub fn renderUpdates(store: *const Store, resource_registry: *const resources.Re
             state.page.item_part = 0;
             state.page.source_index = 0;
         }
-        try assets.ensureLogItem();
-        if (!try renderLogItem(store, resource_registry, scope_registry, assets.log_item.parts, &state.page, output, &length)) break;
+        if (!try renderLogItem(store, resource_registry, scope_registry, try templates.getLogListItem(), &state.page, output, &length)) break;
         if (state.page.page_phase == .gap) state.done = true;
     }
     return .{ .length = length, .done = state.done };
@@ -373,7 +369,7 @@ pub fn beginTraceLogs(store: *const Store, trace_id: [16]u8) TraceRenderState {
     return .{ .page = .{ .next = store.newestHandle(), .page_phase = .records }, .trace_id = trace_id };
 }
 
-pub fn renderTraceLogs(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *TraceRenderState, output: []u8) !struct { length: usize, done: bool } {
+pub fn renderTraceLogs(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, state: *TraceRenderState, output: []u8) !struct { length: usize, done: bool } {
     var length: usize = 0;
     while (length < output.len and !state.done) {
         if (state.page.current == null) {
@@ -391,8 +387,7 @@ pub fn renderTraceLogs(store: *const Store, resource_registry: *const resources.
             } else state.done = true;
             if (state.done) break;
         }
-        try assets.ensureLogItem();
-        if (!try renderLogItem(store, resource_registry, scope_registry, assets.log_item.parts, &state.page, output, &length)) break;
+        if (!try renderLogItem(store, resource_registry, scope_registry, try templates.getLogListItem(), &state.page, output, &length)) break;
         if (state.page.page_phase == .gap) state.done = true;
     }
     return .{ .length = length, .done = state.done };
@@ -551,14 +546,14 @@ pub fn beginDetail(store: *const Store, sequence: u64) ?DetailRenderState {
     return .{ .handle = store.lookupSequence(sequence) orelse return null };
 }
 
-pub fn renderDetail(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *DetailRenderState, output: []u8) !struct { length: usize, done: bool } {
+pub fn renderDetail(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, state: *DetailRenderState, output: []u8) !struct { length: usize, done: bool } {
     const view = store.get(state.handle) orelse return error.LogEntryEvicted;
     const resource = resource_registry.get(view.descriptor.resource_id);
     const scope = scope_registry.get(view.descriptor.scope_id);
-    try assets.ensureLogDetail();
+    const parts = try templates.getLogDetail();
     var length: usize = 0;
-    while (length < output.len and state.part < assets.log_detail.parts.len) {
-        const complete = switch (assets.log_detail.parts[state.part]) {
+    while (length < output.len and state.part < parts.len) {
+        const complete = switch (parts[state.part]) {
             .blob => |blob| html.copyBytes(blob, &state.source_index, output, &length),
             .sequence => copyDecimal(view.descriptor.sequence, state, output, &length),
             .body => html.copyEscaped(normalized.findField(view.blob, .body), &state.source_index, output, &length),
@@ -580,7 +575,7 @@ pub fn renderDetail(store: *const Store, resource_registry: *const resources.Reg
         state.part += 1;
         state.source_index = 0;
     }
-    return .{ .length = length, .done = state.part == assets.log_detail.parts.len };
+    return .{ .length = length, .done = state.part == parts.len };
 }
 
 const TestRegistries = struct {
@@ -660,12 +655,12 @@ test "log descriptors retain log-specific fields across mirrored wrap" {
     }
     try std.testing.expectEqual(store.count, retained);
 
-    var assets = try templates.Assets.init(std.testing.allocator, std.testing.io);
-    defer assets.deinit();
+    try templates.init(std.testing.allocator, std.testing.io);
+    defer templates.deinit();
     var page = beginPage(&store);
     var chunk: [512]u8 = undefined;
     while (true) {
-        const result = try renderPage(&store, &registries.resources, &registries.scopes, &assets, &page, &chunk);
+        const result = try renderPage(&store, &registries.resources, &registries.scopes, &page, &chunk);
         try std.testing.expect(std.mem.indexOf(u8, chunk[0..result.length], "data-eviction-gap") == null);
         if (result.done) break;
     }
@@ -697,14 +692,14 @@ test "log page streams and escapes its body" {
         .span_id = @splat(0),
         .severity = 0,
     });
-    var assets = try templates.Assets.init(std.testing.allocator, std.testing.io);
-    defer assets.deinit();
+    try templates.init(std.testing.allocator, std.testing.io);
+    defer templates.deinit();
     var cursor = beginPage(&store);
     var complete: [16 * 1024]u8 = undefined;
     var complete_len: usize = 0;
     var chunk: [127]u8 = undefined;
     while (true) {
-        const result = try renderPage(&store, &registries.resources, &registries.scopes, &assets, &cursor, &chunk);
+        const result = try renderPage(&store, &registries.resources, &registries.scopes, &cursor, &chunk);
         @memcpy(complete[complete_len..][0..result.length], chunk[0..result.length]);
         complete_len += result.length;
         if (result.done) break;
@@ -726,7 +721,7 @@ test "log page streams and escapes its body" {
     var detail_complete: [16 * 1024]u8 = undefined;
     var detail_length: usize = 0;
     while (true) {
-        const result = try renderDetail(&store, &registries.resources, &registries.scopes, &assets, &detail, &chunk);
+        const result = try renderDetail(&store, &registries.resources, &registries.scopes, &detail, &chunk);
         @memcpy(detail_complete[detail_length..][0..result.length], chunk[0..result.length]);
         detail_length += result.length;
         if (result.done) break;
@@ -746,7 +741,7 @@ test "log page streams and escapes its body" {
     var update_complete: [4096]u8 = undefined;
     var update_length: usize = 0;
     while (true) {
-        const result = try renderUpdates(&store, &registries.resources, &registries.scopes, &assets, &updates, &chunk);
+        const result = try renderUpdates(&store, &registries.resources, &registries.scopes, &updates, &chunk);
         @memcpy(update_complete[update_length..][0..result.length], chunk[0..result.length]);
         update_length += result.length;
         if (result.done) break;
@@ -755,7 +750,7 @@ test "log page streams and escapes its body" {
     try std.testing.expect(std.mem.indexOf(u8, update_rendered, "data-log-open") != null);
     try std.testing.expect(std.mem.indexOf(u8, update_rendered, "<title>") == null);
     var no_updates = beginUpdates(&store, store.newestSequence());
-    const empty = try renderUpdates(&store, &registries.resources, &registries.scopes, &assets, &no_updates, &chunk);
+    const empty = try renderUpdates(&store, &registries.resources, &registries.scopes, &no_updates, &chunk);
     try std.testing.expect(empty.done);
     try std.testing.expectEqual(@as(usize, 0), empty.length);
 }
@@ -786,14 +781,14 @@ test "trace log partial streams only correlated entries" {
         .severity = 0,
     });
 
-    var assets = try templates.Assets.init(std.testing.allocator, std.testing.io);
-    defer assets.deinit();
+    try templates.init(std.testing.allocator, std.testing.io);
+    defer templates.deinit();
     var state = beginTraceLogs(&store, trace_a);
     var complete: [4096]u8 = undefined;
     var complete_length: usize = 0;
     var chunk: [79]u8 = undefined;
     while (true) {
-        const result = try renderTraceLogs(&store, &registries.resources, &registries.scopes, &assets, &state, &chunk);
+        const result = try renderTraceLogs(&store, &registries.resources, &registries.scopes, &state, &chunk);
         @memcpy(complete[complete_length..][0..result.length], chunk[0..result.length]);
         complete_length += result.length;
         if (result.done) break;
@@ -808,7 +803,7 @@ test "trace log partial streams only correlated entries" {
     var trace_c: [16]u8 = @splat(0);
     trace_c[0] = 3;
     var no_matches = beginTraceLogs(&store, trace_c);
-    const empty = try renderTraceLogs(&store, &registries.resources, &registries.scopes, &assets, &no_matches, &chunk);
+    const empty = try renderTraceLogs(&store, &registries.resources, &registries.scopes, &no_matches, &chunk);
     try std.testing.expect(empty.done);
     try std.testing.expectEqual(@as(usize, 0), empty.length);
 }

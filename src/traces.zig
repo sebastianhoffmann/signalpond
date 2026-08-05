@@ -350,16 +350,14 @@ pub fn beginPage(store: *const Store) RenderState {
     return .{ .next = store.newestRootHandle() };
 }
 
-pub fn renderPage(store: *const Store, registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
+pub fn renderPage(store: *const Store, registry: *const resources.Registry, scope_registry: *const scopes.Registry, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
     var length: usize = 0;
     while (length < output.len and state.page_phase != .done) switch (state.page_phase) {
         .layout_before_main, .layout_after_main => {
-            try assets.ensureLayout();
-            if (!renderLayout(assets.layout.parts, state, output, &length)) break;
+            if (!renderLayout(try templates.getLayout(), state, output, &length)) break;
         },
         .traces_before_loop, .traces_after_loop => {
-            try assets.ensureTraces();
-            if (!renderTracesTemplate(assets.traces.parts, state, output, &length)) break;
+            if (!renderTracesTemplate(try templates.getTracesPage(), state, output, &length)) break;
         },
         .records => {
             if (state.current == null) {
@@ -377,8 +375,7 @@ pub fn renderPage(store: *const Store, registry: *const resources.Registry, scop
                 state.item_part = 0;
                 state.source_index = 0;
             }
-            try assets.ensureTraceItem();
-            if (!try renderTraceItem(store, registry, scope_registry, assets.trace_item.parts, state, output, &length)) break;
+            if (!try renderTraceItem(store, registry, scope_registry, try templates.getTraceListItem(), state, output, &length)) break;
         },
         .gap => {
             if (!html.copyBytes(html.eviction_gap_before_record, &state.source_index, output, &length)) break;
@@ -404,7 +401,7 @@ pub fn beginUpdates(store: *const Store, after_sequence: u64) UpdateRenderState 
     };
 }
 
-pub fn renderUpdates(store: *const Store, registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *UpdateRenderState, output: []u8) !struct { length: usize, done: bool } {
+pub fn renderUpdates(store: *const Store, registry: *const resources.Registry, scope_registry: *const scopes.Registry, state: *UpdateRenderState, output: []u8) !struct { length: usize, done: bool } {
     var length: usize = 0;
     while (length < output.len and !state.done) {
         if (state.page.current == null) {
@@ -425,8 +422,7 @@ pub fn renderUpdates(store: *const Store, registry: *const resources.Registry, s
             state.page.item_part = 0;
             state.page.source_index = 0;
         }
-        try assets.ensureTraceItem();
-        if (!try renderTraceItem(store, registry, scope_registry, assets.trace_item.parts, &state.page, output, &length)) break;
+        if (!try renderTraceItem(store, registry, scope_registry, try templates.getTraceListItem(), &state.page, output, &length)) break;
         if (state.page.page_phase == .gap) state.done = true;
     }
     return .{ .length = length, .done = state.done };
@@ -542,12 +538,11 @@ pub fn beginDetail(store: *const Store, trace_id: [16]u8) ?DetailRenderState {
     return .{ .next = store.lookup(trace_id) orelse return null };
 }
 
-pub fn renderDetail(store: *const Store, registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *DetailRenderState, output: []u8) !struct { length: usize, done: bool } {
+pub fn renderDetail(store: *const Store, registry: *const resources.Registry, scope_registry: *const scopes.Registry, state: *DetailRenderState, output: []u8) !struct { length: usize, done: bool } {
     var length: usize = 0;
     while (length < output.len and state.phase != .done) switch (state.phase) {
         .template_before_loop, .template_after_loop => {
-            try assets.ensureTraceDetail();
-            if (!renderDetailTemplate(assets.trace_detail.parts, state, output, &length)) break;
+            if (!renderDetailTemplate(try templates.getTraceDetail(), state, output, &length)) break;
         },
         .spans => {
             if (state.current == null) {
@@ -572,8 +567,7 @@ pub fn renderDetail(store: *const Store, registry: *const resources.Registry, sc
                 state.event_attribute_offset = 0;
                 state.event_attribute_current = 0;
             }
-            try assets.ensureTraceDetailSpan();
-            if (!try renderDetailSpan(store, registry, scope_registry, assets.trace_detail_span.parts, state, output, &length)) break;
+            if (!try renderDetailSpan(store, registry, scope_registry, try templates.getTraceDetailSpan(), state, output, &length)) break;
         },
         .gap => {
             if (!html.copyBytes(html.eviction_gap_before_record, &state.source_index, output, &length)) break;
@@ -1017,14 +1011,14 @@ test "trace page renders preprocessed layout and item templates" {
         .kind = 3,
     });
 
-    var assets = try templates.Assets.init(std.testing.allocator, std.testing.io);
-    defer assets.deinit();
+    try templates.init(std.testing.allocator, std.testing.io);
+    defer templates.deinit();
     var state = beginPage(&store);
     var complete: [16 * 1024]u8 = undefined;
     var complete_len: usize = 0;
     var chunk: [127]u8 = undefined;
     while (true) {
-        const result = try renderPage(&store, &test_registry.registry, &test_registry.scopes, &assets, &state, &chunk);
+        const result = try renderPage(&store, &test_registry.registry, &test_registry.scopes, &state, &chunk);
         @memcpy(complete[complete_len..][0..result.length], chunk[0..result.length]);
         complete_len += result.length;
         if (result.done) break;
@@ -1044,7 +1038,7 @@ test "trace page renders preprocessed layout and item templates" {
     var update_complete: [4096]u8 = undefined;
     var update_length: usize = 0;
     while (true) {
-        const result = try renderUpdates(&store, &test_registry.registry, &test_registry.scopes, &assets, &updates, &chunk);
+        const result = try renderUpdates(&store, &test_registry.registry, &test_registry.scopes, &updates, &chunk);
         @memcpy(update_complete[update_length..][0..result.length], chunk[0..result.length]);
         update_length += result.length;
         if (result.done) break;
@@ -1054,7 +1048,7 @@ test "trace page renders preprocessed layout and item templates" {
     try std.testing.expect(std.mem.indexOf(u8, update_rendered, "child") == null);
     try std.testing.expect(std.mem.indexOf(u8, update_rendered, "<title>") == null);
     var no_updates = beginUpdates(&store, 1);
-    const empty = try renderUpdates(&store, &test_registry.registry, &test_registry.scopes, &assets, &no_updates, &chunk);
+    const empty = try renderUpdates(&store, &test_registry.registry, &test_registry.scopes, &no_updates, &chunk);
     try std.testing.expect(empty.done);
     try std.testing.expectEqual(@as(usize, 0), empty.length);
 }
@@ -1102,14 +1096,14 @@ test "trace detail streams every retained span for one trace" {
         .kind = 3,
     });
 
-    var assets = try templates.Assets.init(std.testing.allocator, std.testing.io);
-    defer assets.deinit();
+    try templates.init(std.testing.allocator, std.testing.io);
+    defer templates.deinit();
     var state = beginDetail(&store, trace_id).?;
     var complete: [16 * 1024]u8 = undefined;
     var complete_len: usize = 0;
     var chunk: [113]u8 = undefined;
     while (true) {
-        const result = try renderDetail(&store, &test_registry.registry, &test_registry.scopes, &assets, &state, &chunk);
+        const result = try renderDetail(&store, &test_registry.registry, &test_registry.scopes, &state, &chunk);
         @memcpy(complete[complete_len..][0..result.length], chunk[0..result.length]);
         complete_len += result.length;
         if (result.done) break;

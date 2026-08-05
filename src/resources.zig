@@ -249,12 +249,12 @@ pub fn beginDetail(resource_id: u8) RenderState {
     return .{ .resource_id = resource_id };
 }
 
-pub fn renderDetail(registry: *const Registry, assets: *templates.Assets, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
-    try assets.ensureResourceDetail();
+pub fn renderDetail(registry: *const Registry, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
+    const parts = try templates.getResourceDetail();
     const resource = registry.get(state.resource_id);
     var length: usize = 0;
-    while (state.part < assets.resource_detail.parts.len and length < output.len) {
-        const complete = switch (assets.resource_detail.parts[state.part]) {
+    while (state.part < parts.len and length < output.len) {
+        const complete = switch (parts[state.part]) {
             .blob => |blob| html.copyBytes(blob, &state.source_index, output, &length),
             .resource_id => copyDecimal(state.resource_id, &state.source_index, output, &length),
             .service_namespace => html.copyEscaped(resource.service_namespace, &state.source_index, output, &length),
@@ -267,7 +267,7 @@ pub fn renderDetail(registry: *const Registry, assets: *templates.Assets, state:
         state.part += 1;
         state.source_index = 0;
     }
-    return .{ .length = length, .done = state.part == assets.resource_detail.parts.len };
+    return .{ .length = length, .done = state.part == parts.len };
 }
 
 fn renderAttributeBag(blob: []const u8, state: *RenderState, output: []u8, length: *usize) !bool {
@@ -496,14 +496,14 @@ test "resource detail streams direct fields and its attribute bag" {
     const resource = "\x0a\x15\x0a\x0cservice.name\x12\x05\x0a\x03api" ++
         "\x0a\x25\x0a\x12telemetry.sdk.name\x12\x0f\x0a\x0dopentelemetry";
     const id = try registry.resolve(resource);
-    var assets = try templates.Assets.init(std.testing.allocator, std.testing.io);
-    defer assets.deinit();
+    try templates.init(std.testing.allocator, std.testing.io);
+    defer templates.deinit();
     var state = beginDetail(id);
     var rendered: [8 * 1024]u8 = undefined;
     var rendered_length: usize = 0;
     var chunk: [127]u8 = undefined;
     while (true) {
-        const result = try renderDetail(&registry, &assets, &state, &chunk);
+        const result = try renderDetail(&registry, &state, &chunk);
         @memcpy(rendered[rendered_length..][0..result.length], chunk[0..result.length]);
         rendered_length += result.length;
         if (result.done) break;

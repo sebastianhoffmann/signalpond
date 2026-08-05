@@ -112,7 +112,6 @@ pub const Server = struct {
     logs_store: log_storage.Store,
     traces_store: trace_storage.Store,
     metrics_store: metric_storage.Store,
-    assets: templates.Assets,
     poll_fds: []posix.pollfd,
     ui_fd: posix.fd_t,
     otlp_fd: posix.fd_t,
@@ -153,8 +152,8 @@ pub const Server = struct {
         errdefer traces_store.deinit();
         var metrics_store = try metric_storage.Store.init(layout.metrics.slice(heap), layout.metrics_payload_capacity);
         errdefer metrics_store.deinit();
-        var assets = try templates.Assets.init(allocator, io);
-        errdefer assets.deinit();
+        try templates.init(allocator, io);
+        errdefer templates.deinit();
 
         const ui_fd = try openListener(config.http);
         errdefer closeFd(ui_fd);
@@ -178,7 +177,6 @@ pub const Server = struct {
             .logs_store = logs_store,
             .traces_store = traces_store,
             .metrics_store = metrics_store,
-            .assets = assets,
             .poll_fds = poll_fds,
             .ui_fd = ui_fd,
             .otlp_fd = otlp_fd,
@@ -192,7 +190,7 @@ pub const Server = struct {
         }
         closeFd(self.ui_fd);
         closeFd(self.otlp_fd);
-        self.assets.deinit();
+        templates.deinit();
         self.logs_store.deinit();
         self.traces_store.deinit();
         self.metrics_store.deinit();
@@ -206,7 +204,7 @@ pub const Server = struct {
             _ = try posix.poll(self.poll_fds, 250);
             if ((self.poll_fds[0].revents & posix.POLL.IN) != 0) self.acceptReady(self.ui_fd, .ui);
             if ((self.poll_fds[1].revents & posix.POLL.IN) != 0) self.acceptReady(self.otlp_fd, .otlp);
-            if ((self.poll_fds[2].revents & posix.POLL.IN) != 0) self.assets.processInotify();
+            if ((self.poll_fds[2].revents & posix.POLL.IN) != 0) templates.processEvents();
             for (self.connections, 0..) |conn, i| {
                 if (!conn.active()) continue;
                 const events = self.poll_fds[i + 3].revents;
@@ -227,7 +225,8 @@ pub const Server = struct {
     fn preparePoll(self: *Server) void {
         self.poll_fds[0] = .{ .fd = self.ui_fd, .events = posix.POLL.IN, .revents = 0 };
         self.poll_fds[1] = .{ .fd = self.otlp_fd, .events = posix.POLL.IN, .revents = 0 };
-        self.poll_fds[2] = .{ .fd = self.assets.watcherFd(), .events = if (self.assets.watcherFd() < 0) 0 else posix.POLL.IN, .revents = 0 };
+        const template_watcher_fd = templates.watcherFd();
+        self.poll_fds[2] = .{ .fd = template_watcher_fd, .events = if (template_watcher_fd < 0) 0 else posix.POLL.IN, .revents = 0 };
         for (self.connections, 0..) |conn, i| self.poll_fds[i + 3] = .{
             .fd = conn.fd,
             .events = if (!conn.active()) 0 else if (conn.state == .writing) posix.POLL.OUT else posix.POLL.IN,
@@ -401,14 +400,14 @@ pub const Server = struct {
             if (send_body) {
                 self.prepareCss(index, head.keep_alive);
             } else {
-                const css = self.assets.ensureCss() catch return self.preparePlain(index, "500 Internal Server Error", "", false, .close);
+                const css = templates.getCss() catch return self.preparePlain(index, "500 Internal Server Error", "", false, .close);
                 self.prepareResponse(index, "200 OK", "text/css; charset=utf-8", css, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
             }
         } else if (std.mem.eql(u8, head.target, "/app.js")) {
             self.discardInput(index, head_len, 0);
-            const js = self.assets.ensureJs() catch return self.preparePlain(index, "500 Internal Server Error", "", false, .close);
+            const js = templates.getJs() catch return self.preparePlain(index, "500 Internal Server Error", "", false, .close);
             self.prepareResponse(index, "200 OK", "text/javascript; charset=utf-8", js, send_body, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-            self.connections[index].asset_generation = self.assets.generation;
+            self.connections[index].asset_generation = templates.generation();
         } else if (std.mem.eql(u8, head.target, "/index.html")) {
             self.discardInput(index, head_len, 0);
             self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", index_html, send_body, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
@@ -541,7 +540,7 @@ pub const Server = struct {
     fn writeConnection(self: *Server, index: usize) void {
         const conn = &self.connections[index];
         if (conn.asset_generation) |generation| {
-            if (generation != self.assets.generation) return self.closeConnection(index);
+            if (generation != templates.generation()) return self.closeConnection(index);
         }
         const output = self.outputBuffer(index);
         if (conn.output_head_sent < conn.output_head_len) {
@@ -662,7 +661,7 @@ pub const Server = struct {
             .metrics => .{ .metrics = metric_storage.beginPage(&self.metrics_store) },
         };
         conn.html_finished = false;
-        conn.asset_generation = self.assets.generation;
+        conn.asset_generation = templates.generation();
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
@@ -673,7 +672,7 @@ pub const Server = struct {
         const conn = &self.connections[index];
         conn.html_render_state = .{ .status = .{} };
         conn.html_finished = false;
-        conn.asset_generation = self.assets.generation;
+        conn.asset_generation = templates.generation();
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
@@ -693,7 +692,7 @@ pub const Server = struct {
             .metrics => .{ .metric_updates = metric_storage.beginUpdates(after_sequence) },
         };
         conn.html_finished = false;
-        conn.asset_generation = self.assets.generation;
+        conn.asset_generation = templates.generation();
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
@@ -704,7 +703,7 @@ pub const Server = struct {
         const conn = &self.connections[index];
         conn.html_render_state = .{ .trace_detail = state };
         conn.html_finished = false;
-        conn.asset_generation = self.assets.generation;
+        conn.asset_generation = templates.generation();
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
@@ -715,7 +714,7 @@ pub const Server = struct {
         const conn = &self.connections[index];
         conn.html_render_state = .{ .log_detail = state };
         conn.html_finished = false;
-        conn.asset_generation = self.assets.generation;
+        conn.asset_generation = templates.generation();
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
@@ -726,7 +725,7 @@ pub const Server = struct {
         const conn = &self.connections[index];
         conn.html_render_state = .{ .trace_logs = log_storage.beginTraceLogs(&self.logs_store, trace_id) };
         conn.html_finished = false;
-        conn.asset_generation = self.assets.generation;
+        conn.asset_generation = templates.generation();
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
@@ -737,7 +736,7 @@ pub const Server = struct {
         const conn = &self.connections[index];
         conn.html_render_state = .{ .resource_detail = resource_storage.beginDetail(resource_id) };
         conn.html_finished = false;
-        conn.asset_generation = self.assets.generation;
+        conn.asset_generation = templates.generation();
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
@@ -748,7 +747,7 @@ pub const Server = struct {
         const conn = &self.connections[index];
         conn.html_render_state = .{ .scope_detail = scope_storage.beginDetail(scope_id) };
         conn.html_finished = false;
-        conn.asset_generation = self.assets.generation;
+        conn.asset_generation = templates.generation();
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
@@ -759,7 +758,7 @@ pub const Server = struct {
         const conn = &self.connections[index];
         conn.html_render_state = .{ .metric_detail = state };
         conn.html_finished = false;
-        conn.asset_generation = self.assets.generation;
+        conn.asset_generation = templates.generation();
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
@@ -777,7 +776,7 @@ pub const Server = struct {
         switch (conn.html_render_state) {
             .none => return self.closeConnection(index),
             .logs => {
-                const result = log_storage.renderPage(&self.logs_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.logs, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = log_storage.renderPage(&self.logs_store, &self.resources, &self.scopes, &conn.html_render_state.logs, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -785,7 +784,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .log_updates => {
-                const result = log_storage.renderUpdates(&self.logs_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.log_updates, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = log_storage.renderUpdates(&self.logs_store, &self.resources, &self.scopes, &conn.html_render_state.log_updates, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("log update rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -793,7 +792,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .log_detail => {
-                const result = log_storage.renderDetail(&self.logs_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.log_detail, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = log_storage.renderDetail(&self.logs_store, &self.resources, &self.scopes, &conn.html_render_state.log_detail, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("log detail template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -801,7 +800,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .trace_logs => {
-                const result = log_storage.renderTraceLogs(&self.logs_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.trace_logs, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = log_storage.renderTraceLogs(&self.logs_store, &self.resources, &self.scopes, &conn.html_render_state.trace_logs, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("trace log rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -809,7 +808,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .traces => {
-                const result = trace_storage.renderPage(&self.traces_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.traces, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = trace_storage.renderPage(&self.traces_store, &self.resources, &self.scopes, &conn.html_render_state.traces, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -817,7 +816,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .trace_updates => {
-                const result = trace_storage.renderUpdates(&self.traces_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.trace_updates, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = trace_storage.renderUpdates(&self.traces_store, &self.resources, &self.scopes, &conn.html_render_state.trace_updates, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("trace update rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -825,7 +824,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .trace_detail => {
-                const result = trace_storage.renderDetail(&self.traces_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.trace_detail, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = trace_storage.renderDetail(&self.traces_store, &self.resources, &self.scopes, &conn.html_render_state.trace_detail, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("trace detail template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -833,7 +832,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .resource_detail => {
-                const result = resource_storage.renderDetail(&self.resources, &self.assets, &conn.html_render_state.resource_detail, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = resource_storage.renderDetail(&self.resources, &conn.html_render_state.resource_detail, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("resource detail template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -841,7 +840,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .scope_detail => {
-                const result = scope_storage.renderDetail(&self.scopes, &self.assets, &conn.html_render_state.scope_detail, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = scope_storage.renderDetail(&self.scopes, &conn.html_render_state.scope_detail, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("scope detail template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -849,7 +848,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .metrics => {
-                const result = metric_storage.renderPage(&self.metrics_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.metrics, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = metric_storage.renderPage(&self.metrics_store, &self.resources, &self.scopes, &conn.html_render_state.metrics, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -857,7 +856,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .metric_updates => {
-                const result = metric_storage.renderUpdates(&self.metrics_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.metric_updates, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = metric_storage.renderUpdates(&self.metrics_store, &self.resources, &self.scopes, &conn.html_render_state.metric_updates, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("metric update rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -865,7 +864,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .metric_detail => {
-                const result = metric_storage.renderDetail(&self.metrics_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.metric_detail, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = metric_storage.renderDetail(&self.metrics_store, &self.resources, &self.scopes, &conn.html_render_state.metric_detail, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("metric detail template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -873,7 +872,7 @@ pub const Server = struct {
                 done = result.done;
             },
             .status => {
-                const result = status_partial.render(&self.assets, self.statusValues(), &conn.html_render_state.status, output[payload_offset .. output.len - 2]) catch |err| {
+                const result = status_partial.render(self.statusValues(), &conn.html_render_state.status, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("status template rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
@@ -902,13 +901,13 @@ pub const Server = struct {
         writeChunkedResponseHead(&writer, "200 OK", "text/css; charset=utf-8", keep_alive) catch return self.closeConnection(index);
         const conn = &self.connections[index];
         conn.css_offset = 0;
-        conn.asset_generation = self.assets.generation;
+        conn.asset_generation = templates.generation();
         self.prepareRaw(index, writer.buffered(), &.{}, .css_next);
     }
 
     fn prepareCssChunk(self: *Server, index: usize) void {
         const conn = &self.connections[index];
-        const css = self.assets.ensureCss() catch |err| {
+        const css = templates.getCss() catch |err| {
             std.debug.print("CSS reload failed: {t}\n", .{err});
             return self.closeConnection(index);
         };

@@ -26,13 +26,14 @@ pub fn build(b: *std.Build) void {
     options.addOption([]const u8, "status_html", @embedFile("web/status.html"));
     options.addOption([]const u8, "app_css", @embedFile("web/app.css"));
     options.addOption([]const u8, "app_js", @embedFile("web/app.js"));
+    const options_module = options.createModule();
 
     const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
     });
-    module.addOptions("build_options", options);
+    module.addImport("build_options", options_module);
     module.addImport("otlp_dotnet_fixture", b.createModule(.{
         .root_source_file = b.path("testdata/otlp_dotnet.zig"),
     }));

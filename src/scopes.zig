@@ -240,12 +240,12 @@ pub fn beginDetail(scope_id: u8) RenderState {
     return .{ .scope_id = scope_id };
 }
 
-pub fn renderDetail(registry: *const Registry, assets: *templates.Assets, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
-    try assets.ensureScopeDetail();
+pub fn renderDetail(registry: *const Registry, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
+    const parts = try templates.getScopeDetail();
     const scope = registry.get(state.scope_id);
     var length: usize = 0;
-    while (state.part < assets.scope_detail.parts.len and length < output.len) {
-        const complete = switch (assets.scope_detail.parts[state.part]) {
+    while (state.part < parts.len and length < output.len) {
+        const complete = switch (parts[state.part]) {
             .blob => |blob| html.copyBytes(blob, &state.source_index, output, &length),
             .scope_id => copyDecimal(state.scope_id, &state.source_index, output, &length),
             .scope_name => html.copyEscaped(scope.name, &state.source_index, output, &length),
@@ -257,7 +257,7 @@ pub fn renderDetail(registry: *const Registry, assets: *templates.Assets, state:
         state.part += 1;
         state.source_index = 0;
     }
-    return .{ .length = length, .done = state.part == assets.scope_detail.parts.len };
+    return .{ .length = length, .done = state.part == parts.len };
 }
 
 fn renderAttributeBag(blob: []const u8, state: *RenderState, output: []u8, length: *usize) !bool {
@@ -435,14 +435,14 @@ test "scope detail streams identity and normalized attributes" {
     defer std.testing.allocator.free(memory);
     var registry = try Registry.init(memory);
     const id = try registry.resolve("\x0a\x05meter\x1a\x10\x0a\x0ascope.flag\x12\x02\x10\x01", "schema.example/v1");
-    var assets = try templates.Assets.init(std.testing.allocator, std.testing.io);
-    defer assets.deinit();
+    try templates.init(std.testing.allocator, std.testing.io);
+    defer templates.deinit();
     var state = beginDetail(id);
     var complete: [8192]u8 = undefined;
     var complete_length: usize = 0;
     var chunk: [97]u8 = undefined;
     while (true) {
-        const result = try renderDetail(&registry, &assets, &state, &chunk);
+        const result = try renderDetail(&registry, &state, &chunk);
         @memcpy(complete[complete_length..][0..result.length], chunk[0..result.length]);
         complete_length += result.length;
         if (result.done) break;

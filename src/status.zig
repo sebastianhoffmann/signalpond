@@ -68,11 +68,11 @@ pub const RenderState = struct {
     source_index: usize = 0,
 };
 
-pub fn render(assets: *templates.Assets, values: Values, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
-    try assets.ensureStatus();
+pub fn render(values: Values, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
+    const parts = try templates.getStatus();
     var length: usize = 0;
-    while (state.part < assets.status.parts.len) {
-        const part = assets.status.parts[state.part];
+    while (state.part < parts.len) {
+        const part = parts[state.part];
         const complete = switch (part) {
             .blob => |blob| html.copyBytes(blob, &state.source_index, output, &length),
             .build_version => html.copyEscaped(values.build_version, &state.source_index, output, &length),
@@ -276,8 +276,8 @@ fn copyDecimal(value: u64, state: *RenderState, output: []u8, length: *usize) bo
 }
 
 test "status partial renders typed values across small chunks" {
-    var assets = try templates.Assets.init(std.testing.allocator, std.testing.io);
-    defer assets.deinit();
+    try templates.init(std.testing.allocator, std.testing.io);
+    defer templates.deinit();
     var values: Values = std.mem.zeroes(Values);
     values.build_version = "test-version";
     values.zig_version = "test-zig";
@@ -303,7 +303,7 @@ test "status partial renders typed values across small chunks" {
     var complete_len: usize = 0;
     var chunk: [73]u8 = undefined;
     while (true) {
-        const result = try render(&assets, values, &state, &chunk);
+        const result = try render(values, &state, &chunk);
         @memcpy(complete[complete_len..][0..result.length], chunk[0..result.length]);
         complete_len += result.length;
         if (result.done) break;
