@@ -1,7 +1,7 @@
 # Monit
 
 A fixed-memory, local-first OTLP dashboard. Backend milestone B2 accepts and
-retains identity- or gzip-encoded OTLP/HTTP protobuf logs, traces, and metrics. The UI
+retains uncompressed OTLP/HTTP protobuf logs, traces, and metrics. The UI
 listener exposes deliberately unstyled, incrementally streamed `/logs`,
 `/traces`, and `/metrics` pages as a storage proof; `/` redirects to `/traces`.
 
@@ -12,12 +12,10 @@ zig build test
 zig build run -- --storage-memory 256MiB --otlp-http 0.0.0.0:4318 --http 127.0.0.1:18888
 ```
 
-For UI development, install the locked Bun dependencies and run the combined
-Tailwind watcher and Zig server:
+For UI development also run the tailwind watcher.
 
 ```sh
-bun install
-bun run dev -- --storage-memory 2MiB
+bun run css:watch
 ```
 
 Debug builds load `web/*.html` and `web/app.css` on demand after inotify marks
@@ -38,8 +36,7 @@ use fixed-size Linux `memfd` regions mapped twice adjacently; metadata memory
 plus physical payload capacity equals each configured signal budget. Runtime
 request bodies, HTTP state, response buffers, and connection slots are carved
 from the heap; request handling performs no application heap allocations.
-Chunked OTLP request bodies remain unsupported. The `--max-request` limit applies
-to both the received body and the decompressed protobuf payload.
+Chunked and compressed OTLP request bodies are deliberately rejected in B1.
 
 Logs and spans are generation-checked records in fixed descriptor rings backed
 directly by mirrored payload buffers, so an allocation crossing the physical
