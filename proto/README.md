@@ -6,7 +6,7 @@ Monit B1 is audited against `opentelemetry-proto` **v1.11.0**, commit
 Upstream: <https://github.com/open-telemetry/opentelemetry-proto/tree/v1.11.0/opentelemetry/proto>
 
 The runtime does not compile generated protobuf objects. Field tables in
-`src/otlp.zig` are transcribed from the stable `common/v1`, `resource/v1`,
+`src/ingestion/otlp.zig` are transcribed from the stable `common/v1`, `resource/v1`,
 `logs/v1`, `trace/v1`, `metrics/v1`, and matching `collector/*/v1` schemas.
 
 When updating the pin:

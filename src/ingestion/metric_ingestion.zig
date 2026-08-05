@@ -1,6 +1,6 @@
 const std = @import("std");
 const attributes = @import("attributes.zig");
-const html = @import("html.zig");
+const html = @import("../ui/html.zig");
 const protobuf = @import("protobuf.zig");
 
 pub const Tag = enum(u8) {

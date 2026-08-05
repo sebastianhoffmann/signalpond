@@ -1,22 +1,25 @@
 const std = @import("std");
 const config_mod = @import("config.zig");
-const gzip = @import("gzip.zig");
 const http1 = @import("http1.zig");
 const memory = @import("memory.zig");
 const log_storage = @import("logs.zig");
 const trace_storage = @import("traces.zig");
 const metric_storage = @import("metrics.zig");
-const otlp = @import("otlp.zig");
+const otlp = @import("ingestion/otlp.zig");
 const resource_storage = @import("resources.zig");
 const scope_storage = @import("scopes.zig");
-const storage_types = @import("storage_types.zig");
-const status_partial = @import("status.zig");
-const templates = @import("templates.zig");
+const status_partial = @import("ui/status_rendering.zig");
+const log_rendering = @import("ui/log_rendering.zig");
+const metric_rendering = @import("ui/metric_rendering.zig");
+const resource_rendering = @import("ui/resource_rendering.zig");
+const scope_rendering = @import("ui/scope_rendering.zig");
+const templates = @import("ui/templates.zig");
+const trace_rendering = @import("ui/trace_rendering.zig");
+const ui_requests = @import("ui/request_handling.zig");
 const build_options = @import("build_options");
 
 const linux = std.os.linux;
 const posix = std.posix;
-const index_html = build_options.index_html;
 const output_capacity = memory.response_bytes_per_client;
 const request_timeout_ms: i64 = 10_000;
 const idle_timeout_ms: i64 = 30_000;
@@ -25,22 +28,22 @@ var stop_requested = std.atomic.Value(bool).init(false);
 
 const ListenerKind = enum { ui, otlp };
 const State = enum { reading_head, reading_body, writing };
-const AfterWrite = enum { close, keep_alive, read_body, html_next, css_next };
+pub const AfterWrite = enum { close, keep_alive, read_body, html_next, css_next };
 
 const HtmlRenderState = union(enum) {
     none,
-    logs: log_storage.RenderState,
-    log_updates: log_storage.UpdateRenderState,
-    log_detail: log_storage.DetailRenderState,
-    trace_logs: log_storage.TraceRenderState,
-    traces: trace_storage.RenderState,
-    trace_updates: trace_storage.UpdateRenderState,
-    trace_detail: trace_storage.DetailRenderState,
-    resource_detail: resource_storage.RenderState,
-    scope_detail: scope_storage.RenderState,
-    metrics: metric_storage.RenderState,
-    metric_updates: metric_storage.UpdateRenderState,
-    metric_detail: metric_storage.DetailRenderState,
+    logs: log_rendering.RenderState,
+    log_updates: log_rendering.UpdateRenderState,
+    log_detail: log_rendering.DetailRenderState,
+    trace_logs: log_rendering.TraceRenderState,
+    traces: trace_rendering.RenderState,
+    trace_updates: trace_rendering.UpdateRenderState,
+    trace_detail: trace_rendering.DetailRenderState,
+    resource_detail: resource_rendering.RenderState,
+    scope_detail: scope_rendering.RenderState,
+    metrics: metric_rendering.RenderState,
+    metric_updates: metric_rendering.UpdateRenderState,
+    metric_detail: metric_rendering.DetailRenderState,
     status: status_partial.RenderState,
 };
 
@@ -309,180 +312,9 @@ pub const Server = struct {
         conn.keep_alive = head.keep_alive;
 
         if (conn.kind == .ui) {
-            self.handleUiHead(index, head, head_len);
+            ui_requests.handleHead(self, index, head, head_len);
         } else {
-            self.handleOtlpHead(index, head, head_len);
-        }
-    }
-
-    fn handleUiHead(self: *Server, index: usize, head: http1.Head, head_len: usize) void {
-        if (head.has_transfer_encoding or (head.content_length orelse 0) != 0) {
-            self.discardInput(index, head_len, 0);
-            self.preparePlain(index, "400 Bad Request", "request body not allowed\n", false, .close);
-            return;
-        }
-        const send_body = head.method != .HEAD;
-        if (head.method != .GET and head.method != .HEAD) {
-            self.discardInput(index, head_len, 0);
-            self.preparePlain(index, "405 Method Not Allowed", "", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-            return;
-        }
-        if (std.mem.eql(u8, head.target, "/healthz")) {
-            self.discardInput(index, head_len, 0);
-            self.prepareResponse(index, "200 OK", "text/plain; charset=utf-8", "ok\n", send_body, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else if (std.mem.eql(u8, head.target, "/api/v1/status")) {
-            self.discardInput(index, head_len, 0);
-            self.prepareStatus(index, send_body, head.keep_alive);
-        } else if (std.mem.eql(u8, head.target, "/partials/status")) {
-            self.discardInput(index, head_len, 0);
-            if (send_body) self.prepareStatusPartial(index, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else if (parseAfterTarget(head.target, "/partials/logs")) |after_sequence| {
-            self.discardInput(index, head_len, 0);
-            if (send_body) self.prepareUpdates(index, .logs, after_sequence, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else if (parseAfterTarget(head.target, "/partials/traces")) |after_sequence| {
-            self.discardInput(index, head_len, 0);
-            if (send_body) self.prepareUpdates(index, .traces, after_sequence, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else if (parseAfterTarget(head.target, "/partials/metrics")) |after_sequence| {
-            self.discardInput(index, head_len, 0);
-            if (send_body) self.prepareUpdates(index, .metrics, after_sequence, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else if (parseTraceLogsTarget(head.target)) |trace_id| {
-            self.discardInput(index, head_len, 0);
-            if (send_body) self.prepareTraceLogs(index, trace_id, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else if (parseLogDetailTarget(head.target)) |sequence| {
-            self.discardInput(index, head_len, 0);
-            const state = log_storage.beginDetail(&self.logs_store, sequence) orelse {
-                self.preparePlain(index, "404 Not Found", "log entry not retained\n", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-                return;
-            };
-            if (send_body) self.prepareLogDetail(index, state, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else if (parseTraceDetailTarget(head.target)) |trace_id| {
-            self.discardInput(index, head_len, 0);
-            const state = trace_storage.beginDetail(&self.traces_store, trace_id) orelse {
-                self.preparePlain(index, "404 Not Found", "trace not retained\n", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-                return;
-            };
-            if (send_body) self.prepareTraceDetail(index, state, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else if (parseResourceDetailTarget(head.target)) |resource_id| {
-            self.discardInput(index, head_len, 0);
-            if (!self.resources.contains(resource_id)) {
-                self.preparePlain(index, "404 Not Found", "resource not retained\n", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-                return;
-            }
-            if (send_body) self.prepareResourceDetail(index, resource_id, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else if (parseScopeDetailTarget(head.target)) |scope_id| {
-            self.discardInput(index, head_len, 0);
-            if (!self.scopes.contains(scope_id)) {
-                self.preparePlain(index, "404 Not Found", "scope not retained\n", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-                return;
-            }
-            if (send_body) self.prepareScopeDetail(index, scope_id, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else if (parseMetricDetailTarget(head.target)) |series_key| {
-            self.discardInput(index, head_len, 0);
-            const state = metric_storage.beginDetail(&self.metrics_store, series_key) orelse {
-                self.preparePlain(index, "404 Not Found", "metric series not retained\n", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-                return;
-            };
-            if (send_body) self.prepareMetricDetail(index, state, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else if (std.mem.eql(u8, head.target, "/")) {
-            self.discardInput(index, head_len, 0);
-            self.prepareRedirect(index, "/traces", head.keep_alive);
-        } else if (std.mem.eql(u8, head.target, "/logs")) {
-            self.discardInput(index, head_len, 0);
-            if (send_body) self.prepareHtmlPage(index, .logs, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else if (std.mem.eql(u8, head.target, "/traces")) {
-            self.discardInput(index, head_len, 0);
-            if (send_body) self.prepareHtmlPage(index, .traces, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else if (std.mem.eql(u8, head.target, "/metrics")) {
-            self.discardInput(index, head_len, 0);
-            if (send_body) self.prepareHtmlPage(index, .metrics, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else if (std.mem.eql(u8, head.target, "/app.css")) {
-            self.discardInput(index, head_len, 0);
-            if (send_body) {
-                self.prepareCss(index, head.keep_alive);
-            } else {
-                const css = templates.getCss() catch return self.preparePlain(index, "500 Internal Server Error", "", false, .close);
-                self.prepareResponse(index, "200 OK", "text/css; charset=utf-8", css, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-            }
-        } else if (std.mem.eql(u8, head.target, "/app.js")) {
-            self.discardInput(index, head_len, 0);
-            const js = templates.getJs() catch return self.preparePlain(index, "500 Internal Server Error", "", false, .close);
-            self.prepareResponse(index, "200 OK", "text/javascript; charset=utf-8", js, send_body, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-            self.connections[index].asset_generation = templates.generation();
-        } else if (std.mem.eql(u8, head.target, "/index.html")) {
-            self.discardInput(index, head_len, 0);
-            self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", index_html, send_body, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        } else {
-            self.discardInput(index, head_len, 0);
-            self.preparePlain(index, "404 Not Found", "", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-        }
-    }
-
-    fn handleOtlpHead(self: *Server, index: usize, head: http1.Head, head_len: usize) void {
-        const signal: otlp.Signal = if (std.mem.eql(u8, head.target, "/v1/logs"))
-            .logs
-        else if (std.mem.eql(u8, head.target, "/v1/traces"))
-            .traces
-        else if (std.mem.eql(u8, head.target, "/v1/metrics"))
-            .metrics
-        else {
-            self.discardInput(index, head_len, 0);
-            self.prepareProtocolError(index, "404 Not Found", "unknown OTLP endpoint", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
-            return;
-        };
-        if (head.method != .POST) {
-            self.discardInput(index, head_len, 0);
-            self.prepareProtocolError(index, "405 Method Not Allowed", "OTLP endpoints require POST", false, .close);
-            return;
-        }
-        if (head.has_transfer_encoding) {
-            self.discardInput(index, head_len, 0);
-            self.prepareProtocolError(index, "501 Not Implemented", "chunked request bodies are not supported", false, .close);
-            return;
-        }
-        const content_length = head.content_length orelse {
-            self.discardInput(index, head_len, 0);
-            self.prepareProtocolError(index, "411 Length Required", "Content-Length is required", false, .close);
-            return;
-        };
-        if (content_length > self.config.max_request_bytes) {
-            self.discardInput(index, head_len, 0);
-            self.prepareProtocolError(index, "413 Content Too Large", "request body exceeds configured limit", false, .close);
-            return;
-        }
-        if (!head.content_type_protobuf) {
-            self.discardInput(index, head_len, 0);
-            self.prepareProtocolError(index, "415 Unsupported Media Type", "expected application/x-protobuf", false, .close);
-            return;
-        }
-        if (head.content_encoding == .unsupported) {
-            self.discardInput(index, head_len, 0);
-            self.prepareProtocolError(index, "415 Unsupported Media Type", "expected identity or gzip content encoding", false, .close);
-            return;
-        }
-        const slot = self.acquireBodySlot(index) orelse {
-            self.discardInput(index, head_len, 0);
-            self.counters.rejected_connections += 1;
-            self.prepareProtocolError(index, "503 Service Unavailable", "no ingestion slot available", false, .close);
-            return;
-        };
-        const conn = &self.connections[index];
-        conn.body_slot = slot;
-        conn.body_expected = content_length;
-        conn.body_len = 0;
-        conn.signal = signal;
-        conn.content_encoding = head.content_encoding;
-        const extra = conn.input_len - head_len;
-        const initial = @min(extra, content_length);
-        if (initial != 0) @memcpy(self.bodyBuffer(slot)[0..initial], self.inputBuffer(index)[head_len..][0..initial]);
-        conn.body_len = initial;
-        self.discardInput(index, head_len, initial);
-
-        if (content_length == initial) {
-            self.processOtlp(index);
-        } else if (head.expect_continue) {
-            self.prepareRaw(index, "HTTP/1.1 100 Continue\r\n\r\n", &.{}, .read_body);
-        } else {
-            conn.state = .reading_body;
+            otlp.handleHead(self, index, head, head_len);
         }
     }
 
@@ -500,41 +332,7 @@ pub const Server = struct {
         if (received == 0) return self.closeConnection(index);
         conn.body_len += received;
         conn.last_activity_ms = self.nowMs();
-        if (conn.body_len == conn.body_expected) self.processOtlp(index);
-    }
-
-    fn processOtlp(self: *Server, index: usize) void {
-        const conn = &self.connections[index];
-        const wire_body = self.bodyBuffer(conn.body_slot.?)[0..conn.body_len];
-        const body = switch (conn.content_encoding) {
-            .identity => wire_body,
-            .gzip => gzip.decompress(wire_body, self.decodedBodyBuffer(conn.body_slot.?)) catch |err| {
-                self.counters.bad_requests += 1;
-                self.releaseBodySlot(index);
-                const status = if (err == error.OutputTooLarge) "413 Content Too Large" else "400 Bad Request";
-                self.prepareProtocolError(index, status, @errorName(err), conn.keep_alive, if (conn.keep_alive) .keep_alive else .close);
-                return;
-            },
-            .unsupported => unreachable,
-        };
-        _ = otlp.decode(conn.signal, body, .{}) catch |err| {
-            self.counters.bad_requests += 1;
-            self.releaseBodySlot(index);
-            self.prepareProtocolError(index, "400 Bad Request", @errorName(err), conn.keep_alive, if (conn.keep_alive) .keep_alive else .close);
-            return;
-        };
-        var sink: StoreSink = .{ .server = self };
-        otlp.visitItems(conn.signal, body, &sink) catch |err| {
-            self.counters.bad_requests += 1;
-            self.releaseBodySlot(index);
-            self.prepareProtocolError(index, "400 Bad Request", @errorName(err), conn.keep_alive, if (conn.keep_alive) .keep_alive else .close);
-            return;
-        };
-        self.releaseBodySlot(index);
-        var response: [512]u8 = undefined;
-        const message = if (sink.rejected == 0) "" else "items exceeded the configured per-store capacity";
-        const encoded = otlp.encodeSuccess(&response, sink.rejected, message) catch &.{};
-        self.prepareInlineResponse(index, "200 OK", "application/x-protobuf", encoded, true, conn.keep_alive, if (conn.keep_alive) .keep_alive else .close);
+        if (conn.body_len == conn.body_expected) otlp.process(self, index);
     }
 
     fn writeConnection(self: *Server, index: usize) void {
@@ -575,8 +373,8 @@ pub const Server = struct {
             .close => self.closeConnection(index),
             .read_body => conn.state = .reading_body,
             .keep_alive => self.resetForNextRequest(index),
-            .html_next => self.prepareHtmlChunk(index),
-            .css_next => self.prepareCssChunk(index),
+            .html_next => ui_requests.prepareChunk(self, index),
+            .css_next => ui_requests.prepareCssChunk(self, index),
         }
     }
 
@@ -596,7 +394,7 @@ pub const Server = struct {
         if (conn.input_len != 0) self.scanHead(index);
     }
 
-    fn discardInput(self: *Server, index: usize, head_len: usize, body_bytes: usize) void {
+    pub fn discardInput(self: *Server, index: usize, head_len: usize, body_bytes: usize) void {
         const conn = &self.connections[index];
         const consumed = head_len + body_bytes;
         const remaining = conn.input_len - consumed;
@@ -605,7 +403,7 @@ pub const Server = struct {
         conn.scan_pos = 0;
     }
 
-    fn prepareStatus(self: *Server, index: usize, send_body: bool, keep_alive: bool) void {
+    pub fn prepareStatus(self: *Server, index: usize, send_body: bool, keep_alive: bool) void {
         var json_buffer: [output_capacity - 256]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&json_buffer);
         const uptime_ms = self.started.durationTo(.now(self.io, .awake)).toMilliseconds();
@@ -616,24 +414,24 @@ pub const Server = struct {
         self.prepareInlineResponse(index, "200 OK", "application/json", writer.buffered(), send_body, keep_alive, if (keep_alive) .keep_alive else .close);
     }
 
-    fn prepareProtocolError(self: *Server, index: usize, status: []const u8, message: []const u8, keep_alive: bool, after: AfterWrite) void {
+    pub fn prepareProtocolError(self: *Server, index: usize, status: []const u8, message: []const u8, keep_alive: bool, after: AfterWrite) void {
         var encoded: [512]u8 = undefined;
         const body = otlp.encodeStatus(&encoded, rpcCode(status), message) catch &.{};
         self.prepareInlineResponse(index, status, "application/x-protobuf", body, true, keep_alive, after);
     }
 
-    fn preparePlain(self: *Server, index: usize, status: []const u8, body: []const u8, keep_alive: bool, after: AfterWrite) void {
+    pub fn preparePlain(self: *Server, index: usize, status: []const u8, body: []const u8, keep_alive: bool, after: AfterWrite) void {
         self.prepareInlineResponse(index, status, "text/plain; charset=utf-8", body, true, keep_alive, after);
     }
 
-    fn prepareRedirect(self: *Server, index: usize, location: []const u8, keep_alive: bool) void {
+    pub fn prepareRedirect(self: *Server, index: usize, location: []const u8, keep_alive: bool) void {
         const output = self.outputBuffer(index);
         var writer: std.Io.Writer = .fixed(output);
         writer.print("HTTP/1.1 302 Found\r\nLocation: {s}\r\nContent-Length: 0\r\nConnection: {s}\r\nCache-Control: no-store\r\n\r\n", .{ location, if (keep_alive) "keep-alive" else "close" }) catch return self.closeConnection(index);
         self.prepareRaw(index, writer.buffered(), &.{}, if (keep_alive) .keep_alive else .close);
     }
 
-    fn prepareInlineResponse(self: *Server, index: usize, status: []const u8, content_type: []const u8, body: []const u8, send_body: bool, keep_alive: bool, after: AfterWrite) void {
+    pub fn prepareInlineResponse(self: *Server, index: usize, status: []const u8, content_type: []const u8, body: []const u8, send_body: bool, keep_alive: bool, after: AfterWrite) void {
         const output = self.outputBuffer(index);
         var writer: std.Io.Writer = .fixed(output);
         writeResponseHead(&writer, status, content_type, body.len, keep_alive) catch return self.closeConnection(index);
@@ -643,295 +441,14 @@ pub const Server = struct {
         self.prepareRaw(index, output[0..head_len], inline_body, after);
     }
 
-    fn prepareResponse(self: *Server, index: usize, status: []const u8, content_type: []const u8, body: []const u8, send_body: bool, keep_alive: bool, after: AfterWrite) void {
+    pub fn prepareResponse(self: *Server, index: usize, status: []const u8, content_type: []const u8, body: []const u8, send_body: bool, keep_alive: bool, after: AfterWrite) void {
         const output = self.outputBuffer(index);
         var writer: std.Io.Writer = .fixed(output);
         writeResponseHead(&writer, status, content_type, body.len, keep_alive) catch return self.closeConnection(index);
         self.prepareRaw(index, writer.buffered(), if (send_body) body else &.{}, after);
     }
 
-    fn prepareHtmlPage(self: *Server, index: usize, signal: storage_types.Signal, keep_alive: bool) void {
-        const output = self.outputBuffer(index);
-        var writer: std.Io.Writer = .fixed(output);
-        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
-        const conn = &self.connections[index];
-        conn.html_render_state = switch (signal) {
-            .logs => .{ .logs = log_storage.beginPage(&self.logs_store) },
-            .traces => .{ .traces = trace_storage.beginPage(&self.traces_store) },
-            .metrics => .{ .metrics = metric_storage.beginPage(&self.metrics_store) },
-        };
-        conn.html_finished = false;
-        conn.asset_generation = templates.generation();
-        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
-    }
-
-    fn prepareStatusPartial(self: *Server, index: usize, keep_alive: bool) void {
-        const output = self.outputBuffer(index);
-        var writer: std.Io.Writer = .fixed(output);
-        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
-        const conn = &self.connections[index];
-        conn.html_render_state = .{ .status = .{} };
-        conn.html_finished = false;
-        conn.asset_generation = templates.generation();
-        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
-    }
-
-    fn prepareUpdates(self: *Server, index: usize, signal: storage_types.Signal, after_sequence: u64, keep_alive: bool) void {
-        const output = self.outputBuffer(index);
-        var writer: std.Io.Writer = .fixed(output);
-        const sequences: struct { oldest: u64, newest: u64 } = switch (signal) {
-            .logs => .{ .oldest = self.logs_store.oldestSequence(), .newest = self.logs_store.newestSequence() },
-            .traces => .{ .oldest = self.traces_store.oldestSequence(), .newest = self.traces_store.newestSequence() },
-            .metrics => .{ .oldest = self.metrics_store.oldestSequence(), .newest = self.metrics_store.newestSequence() },
-        };
-        writeChunkedSequenceResponseHead(&writer, keep_alive, sequences.oldest, sequences.newest) catch return self.closeConnection(index);
-        const conn = &self.connections[index];
-        conn.html_render_state = switch (signal) {
-            .logs => .{ .log_updates = log_storage.beginUpdates(&self.logs_store, after_sequence) },
-            .traces => .{ .trace_updates = trace_storage.beginUpdates(&self.traces_store, after_sequence) },
-            .metrics => .{ .metric_updates = metric_storage.beginUpdates(after_sequence) },
-        };
-        conn.html_finished = false;
-        conn.asset_generation = templates.generation();
-        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
-    }
-
-    fn prepareTraceDetail(self: *Server, index: usize, state: trace_storage.DetailRenderState, keep_alive: bool) void {
-        const output = self.outputBuffer(index);
-        var writer: std.Io.Writer = .fixed(output);
-        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
-        const conn = &self.connections[index];
-        conn.html_render_state = .{ .trace_detail = state };
-        conn.html_finished = false;
-        conn.asset_generation = templates.generation();
-        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
-    }
-
-    fn prepareLogDetail(self: *Server, index: usize, state: log_storage.DetailRenderState, keep_alive: bool) void {
-        const output = self.outputBuffer(index);
-        var writer: std.Io.Writer = .fixed(output);
-        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
-        const conn = &self.connections[index];
-        conn.html_render_state = .{ .log_detail = state };
-        conn.html_finished = false;
-        conn.asset_generation = templates.generation();
-        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
-    }
-
-    fn prepareTraceLogs(self: *Server, index: usize, trace_id: [16]u8, keep_alive: bool) void {
-        const output = self.outputBuffer(index);
-        var writer: std.Io.Writer = .fixed(output);
-        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
-        const conn = &self.connections[index];
-        conn.html_render_state = .{ .trace_logs = log_storage.beginTraceLogs(&self.logs_store, trace_id) };
-        conn.html_finished = false;
-        conn.asset_generation = templates.generation();
-        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
-    }
-
-    fn prepareResourceDetail(self: *Server, index: usize, resource_id: u8, keep_alive: bool) void {
-        const output = self.outputBuffer(index);
-        var writer: std.Io.Writer = .fixed(output);
-        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
-        const conn = &self.connections[index];
-        conn.html_render_state = .{ .resource_detail = resource_storage.beginDetail(resource_id) };
-        conn.html_finished = false;
-        conn.asset_generation = templates.generation();
-        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
-    }
-
-    fn prepareScopeDetail(self: *Server, index: usize, scope_id: u8, keep_alive: bool) void {
-        const output = self.outputBuffer(index);
-        var writer: std.Io.Writer = .fixed(output);
-        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
-        const conn = &self.connections[index];
-        conn.html_render_state = .{ .scope_detail = scope_storage.beginDetail(scope_id) };
-        conn.html_finished = false;
-        conn.asset_generation = templates.generation();
-        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
-    }
-
-    fn prepareMetricDetail(self: *Server, index: usize, state: metric_storage.DetailRenderState, keep_alive: bool) void {
-        const output = self.outputBuffer(index);
-        var writer: std.Io.Writer = .fixed(output);
-        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
-        const conn = &self.connections[index];
-        conn.html_render_state = .{ .metric_detail = state };
-        conn.html_finished = false;
-        conn.asset_generation = templates.generation();
-        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
-    }
-
-    fn prepareHtmlChunk(self: *Server, index: usize) void {
-        const conn = &self.connections[index];
-        if (conn.html_finished) {
-            conn.html_render_state = .none;
-            self.prepareRaw(index, "0\r\n\r\n", &.{}, if (conn.keep_alive) .keep_alive else .close);
-            return;
-        }
-        const output = self.outputBuffer(index);
-        const payload_offset = 8;
-        var length: usize = undefined;
-        var done: bool = undefined;
-        switch (conn.html_render_state) {
-            .none => return self.closeConnection(index),
-            .logs => {
-                const result = log_storage.renderPage(&self.logs_store, &self.resources, &self.scopes, &conn.html_render_state.logs, output[payload_offset .. output.len - 2]) catch |err| {
-                    std.debug.print("template rendering failed: {t}\n", .{err});
-                    return self.closeConnection(index);
-                };
-                length = result.length;
-                done = result.done;
-            },
-            .log_updates => {
-                const result = log_storage.renderUpdates(&self.logs_store, &self.resources, &self.scopes, &conn.html_render_state.log_updates, output[payload_offset .. output.len - 2]) catch |err| {
-                    std.debug.print("log update rendering failed: {t}\n", .{err});
-                    return self.closeConnection(index);
-                };
-                length = result.length;
-                done = result.done;
-            },
-            .log_detail => {
-                const result = log_storage.renderDetail(&self.logs_store, &self.resources, &self.scopes, &conn.html_render_state.log_detail, output[payload_offset .. output.len - 2]) catch |err| {
-                    std.debug.print("log detail template rendering failed: {t}\n", .{err});
-                    return self.closeConnection(index);
-                };
-                length = result.length;
-                done = result.done;
-            },
-            .trace_logs => {
-                const result = log_storage.renderTraceLogs(&self.logs_store, &self.resources, &self.scopes, &conn.html_render_state.trace_logs, output[payload_offset .. output.len - 2]) catch |err| {
-                    std.debug.print("trace log rendering failed: {t}\n", .{err});
-                    return self.closeConnection(index);
-                };
-                length = result.length;
-                done = result.done;
-            },
-            .traces => {
-                const result = trace_storage.renderPage(&self.traces_store, &self.resources, &self.scopes, &conn.html_render_state.traces, output[payload_offset .. output.len - 2]) catch |err| {
-                    std.debug.print("template rendering failed: {t}\n", .{err});
-                    return self.closeConnection(index);
-                };
-                length = result.length;
-                done = result.done;
-            },
-            .trace_updates => {
-                const result = trace_storage.renderUpdates(&self.traces_store, &self.resources, &self.scopes, &conn.html_render_state.trace_updates, output[payload_offset .. output.len - 2]) catch |err| {
-                    std.debug.print("trace update rendering failed: {t}\n", .{err});
-                    return self.closeConnection(index);
-                };
-                length = result.length;
-                done = result.done;
-            },
-            .trace_detail => {
-                const result = trace_storage.renderDetail(&self.traces_store, &self.resources, &self.scopes, &conn.html_render_state.trace_detail, output[payload_offset .. output.len - 2]) catch |err| {
-                    std.debug.print("trace detail template rendering failed: {t}\n", .{err});
-                    return self.closeConnection(index);
-                };
-                length = result.length;
-                done = result.done;
-            },
-            .resource_detail => {
-                const result = resource_storage.renderDetail(&self.resources, &conn.html_render_state.resource_detail, output[payload_offset .. output.len - 2]) catch |err| {
-                    std.debug.print("resource detail template rendering failed: {t}\n", .{err});
-                    return self.closeConnection(index);
-                };
-                length = result.length;
-                done = result.done;
-            },
-            .scope_detail => {
-                const result = scope_storage.renderDetail(&self.scopes, &conn.html_render_state.scope_detail, output[payload_offset .. output.len - 2]) catch |err| {
-                    std.debug.print("scope detail template rendering failed: {t}\n", .{err});
-                    return self.closeConnection(index);
-                };
-                length = result.length;
-                done = result.done;
-            },
-            .metrics => {
-                const result = metric_storage.renderPage(&self.metrics_store, &self.resources, &self.scopes, &conn.html_render_state.metrics, output[payload_offset .. output.len - 2]) catch |err| {
-                    std.debug.print("template rendering failed: {t}\n", .{err});
-                    return self.closeConnection(index);
-                };
-                length = result.length;
-                done = result.done;
-            },
-            .metric_updates => {
-                const result = metric_storage.renderUpdates(&self.metrics_store, &self.resources, &self.scopes, &conn.html_render_state.metric_updates, output[payload_offset .. output.len - 2]) catch |err| {
-                    std.debug.print("metric update rendering failed: {t}\n", .{err});
-                    return self.closeConnection(index);
-                };
-                length = result.length;
-                done = result.done;
-            },
-            .metric_detail => {
-                const result = metric_storage.renderDetail(&self.metrics_store, &self.resources, &self.scopes, &conn.html_render_state.metric_detail, output[payload_offset .. output.len - 2]) catch |err| {
-                    std.debug.print("metric detail template rendering failed: {t}\n", .{err});
-                    return self.closeConnection(index);
-                };
-                length = result.length;
-                done = result.done;
-            },
-            .status => {
-                const result = status_partial.render(self.statusValues(), &conn.html_render_state.status, output[payload_offset .. output.len - 2]) catch |err| {
-                    std.debug.print("status template rendering failed: {t}\n", .{err});
-                    return self.closeConnection(index);
-                };
-                length = result.length;
-                done = result.done;
-            },
-        }
-        if (length == 0 and done) {
-            conn.html_finished = true;
-            return self.prepareHtmlChunk(index);
-        }
-        var chunk_head_buffer: [8]u8 = undefined;
-        var chunk_head_writer: std.Io.Writer = .fixed(&chunk_head_buffer);
-        chunk_head_writer.print("{x}\r\n", .{length}) catch return self.closeConnection(index);
-        const head = chunk_head_writer.buffered();
-        std.mem.copyForwards(u8, output[head.len..][0..length], output[payload_offset..][0..length]);
-        @memcpy(output[0..head.len], head);
-        @memcpy(output[head.len + length ..][0..2], "\r\n");
-        conn.html_finished = done;
-        self.prepareRaw(index, output[0 .. head.len + length + 2], &.{}, .html_next);
-    }
-
-    fn prepareCss(self: *Server, index: usize, keep_alive: bool) void {
-        const output = self.outputBuffer(index);
-        var writer: std.Io.Writer = .fixed(output);
-        writeChunkedResponseHead(&writer, "200 OK", "text/css; charset=utf-8", keep_alive) catch return self.closeConnection(index);
-        const conn = &self.connections[index];
-        conn.css_offset = 0;
-        conn.asset_generation = templates.generation();
-        self.prepareRaw(index, writer.buffered(), &.{}, .css_next);
-    }
-
-    fn prepareCssChunk(self: *Server, index: usize) void {
-        const conn = &self.connections[index];
-        const css = templates.getCss() catch |err| {
-            std.debug.print("CSS reload failed: {t}\n", .{err});
-            return self.closeConnection(index);
-        };
-        if (conn.css_offset >= css.len) {
-            conn.asset_generation = null;
-            self.prepareRaw(index, "0\r\n\r\n", &.{}, if (conn.keep_alive) .keep_alive else .close);
-            return;
-        }
-        const output = self.outputBuffer(index);
-        const payload_offset = 8;
-        const length = @min(css.len - conn.css_offset, output.len - payload_offset - 2);
-        @memcpy(output[payload_offset..][0..length], css[conn.css_offset..][0..length]);
-        conn.css_offset += length;
-        var chunk_head_buffer: [8]u8 = undefined;
-        var chunk_head_writer: std.Io.Writer = .fixed(&chunk_head_buffer);
-        chunk_head_writer.print("{x}\r\n", .{length}) catch return self.closeConnection(index);
-        const head = chunk_head_writer.buffered();
-        std.mem.copyForwards(u8, output[head.len..][0..length], output[payload_offset..][0..length]);
-        @memcpy(output[0..head.len], head);
-        @memcpy(output[head.len + length ..][0..2], "\r\n");
-        self.prepareRaw(index, output[0 .. head.len + length + 2], &.{}, .css_next);
-    }
-
-    fn prepareRaw(self: *Server, index: usize, head: []const u8, body: []const u8, after: AfterWrite) void {
+    pub fn prepareRaw(self: *Server, index: usize, head: []const u8, body: []const u8, after: AfterWrite) void {
         const conn = &self.connections[index];
         const output = self.outputBuffer(index);
         if (head.ptr != output.ptr) @memcpy(output[0..head.len], head);
@@ -943,7 +460,7 @@ pub const Server = struct {
         conn.state = .writing;
     }
 
-    fn acquireBodySlot(self: *Server, owner: usize) ?usize {
+    pub fn acquireBodySlot(self: *Server, owner: usize) ?usize {
         for (self.body_owners, 0..) |current, i| if (current == null) {
             self.body_owners[i] = owner;
             return i;
@@ -951,13 +468,13 @@ pub const Server = struct {
         return null;
     }
 
-    fn releaseBodySlot(self: *Server, connection_index: usize) void {
+    pub fn releaseBodySlot(self: *Server, connection_index: usize) void {
         const conn = &self.connections[connection_index];
         if (conn.body_slot) |slot| self.body_owners[slot] = null;
         conn.body_slot = null;
     }
 
-    fn closeConnection(self: *Server, index: usize) void {
+    pub fn closeConnection(self: *Server, index: usize) void {
         const conn = &self.connections[index];
         if (!conn.active()) return;
         self.releaseBodySlot(index);
@@ -975,22 +492,22 @@ pub const Server = struct {
         }
     }
 
-    fn inputBuffer(self: *Server, index: usize) []u8 {
+    pub fn inputBuffer(self: *Server, index: usize) []u8 {
         const start = index * self.config.max_header_bytes;
         return self.input_buffers[start..][0..self.config.max_header_bytes];
     }
 
-    fn outputBuffer(self: *Server, index: usize) []u8 {
+    pub fn outputBuffer(self: *Server, index: usize) []u8 {
         const start = index * output_capacity;
         return self.output_buffers[start..][0..output_capacity];
     }
 
-    fn bodyBuffer(self: *Server, index: usize) []u8 {
+    pub fn bodyBuffer(self: *Server, index: usize) []u8 {
         const start = index * self.config.max_request_bytes;
         return self.body_buffers[start..][0..self.config.max_request_bytes];
     }
 
-    fn decodedBodyBuffer(self: *Server, index: usize) []u8 {
+    pub fn decodedBodyBuffer(self: *Server, index: usize) []u8 {
         const start = index * self.config.max_request_bytes;
         return self.decoded_body_buffers[start..][0..self.config.max_request_bytes];
     }
@@ -999,7 +516,7 @@ pub const Server = struct {
         return std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
     }
 
-    fn statusValues(self: *Server) status_partial.Values {
+    pub fn statusValues(self: *Server) status_partial.Values {
         const uptime = self.started.durationTo(.now(self.io, .awake)).toMilliseconds();
         return .{
             .build_version = build_options.version,
@@ -1099,101 +616,15 @@ fn writeStatusJson(self: *Server, writer: *std.Io.Writer, uptime_ms: i64) !void 
     );
 }
 
-const StoreSink = struct {
-    server: *Server,
-    rejected: u64 = 0,
-    resource: []const u8 = &.{},
-    resource_id: u8 = 0,
-    resource_initialized: bool = false,
-    scope: []const u8 = &.{},
-    scope_schema_url: []const u8 = &.{},
-    scope_id: u8 = 0,
-    scope_initialized: bool = false,
-
-    pub fn onItem(self: *StoreSink, item: otlp.Item) !void {
-        const resource_id = try self.resolveResource(item.resource);
-        const scope_id = try self.resolveScope(item.scope, item.scope_schema_url);
-        const accepted = switch (item.signal) {
-            .logs => self.server.logs_store.insert(.{
-                .resource_id = resource_id,
-                .scope_id = scope_id,
-                .record = item.record,
-                .timestamp = item.timestamp,
-                .observed_timestamp = item.end_timestamp,
-                .trace_id = item.key,
-                .span_id = item.secondary,
-                .severity = item.severity,
-            }),
-            .traces => self.server.traces_store.insert(.{
-                .resource_id = resource_id,
-                .scope_id = scope_id,
-                .record = item.record,
-                .trace_id = item.key,
-                .span_id = item.secondary,
-                .parent_span_id = item.parent_span_id,
-                .start_timestamp = item.timestamp,
-                .end_timestamp = item.end_timestamp,
-                .kind = item.kind,
-            }),
-            .metrics => self.server.metrics_store.insert(.{
-                .resource_id = resource_id,
-                .scope_id = scope_id,
-                .name = item.metric_name,
-                .description = item.metric_description,
-                .unit = item.metric_unit,
-                .point = item.record,
-                .timestamp = item.end_timestamp,
-                .start_timestamp = item.timestamp,
-                .kind = item.kind,
-                .temporality = item.metric_temporality,
-                .monotonic = item.metric_monotonic,
-            }),
-        };
-        _ = accepted catch {
-            self.rejected +|= 1;
-            switch (item.signal) {
-                .logs => self.server.counters.rejected_logs +|= 1,
-                .traces => self.server.counters.rejected_spans +|= 1,
-                .metrics => self.server.counters.rejected_metric_points +|= 1,
-            }
-            return;
-        };
-        switch (item.signal) {
-            .logs => self.server.counters.accepted_logs +|= 1,
-            .traces => self.server.counters.accepted_spans +|= 1,
-            .metrics => self.server.counters.accepted_metric_points +|= 1,
-        }
-    }
-
-    fn resolveResource(self: *StoreSink, resource: []const u8) !u8 {
-        if (!self.resource_initialized or self.resource.ptr != resource.ptr or self.resource.len != resource.len) {
-            self.resource = resource;
-            self.resource_id = try self.server.resources.resolve(resource);
-            self.resource_initialized = true;
-        }
-        return self.resource_id;
-    }
-
-    fn resolveScope(self: *StoreSink, scope: []const u8, schema_url: []const u8) !u8 {
-        if (!self.scope_initialized or self.scope.ptr != scope.ptr or self.scope.len != scope.len or self.scope_schema_url.ptr != schema_url.ptr or self.scope_schema_url.len != schema_url.len) {
-            self.scope = scope;
-            self.scope_schema_url = schema_url;
-            self.scope_id = try self.server.scopes.resolve(scope, schema_url);
-            self.scope_initialized = true;
-        }
-        return self.scope_id;
-    }
-};
-
 fn writeResponseHead(writer: *std.Io.Writer, status: []const u8, content_type: []const u8, content_length: usize, keep_alive: bool) !void {
     try writer.print("HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: {s}\r\nCache-Control: no-store\r\n\r\n", .{ status, content_type, content_length, if (keep_alive) "keep-alive" else "close" });
 }
 
-fn writeChunkedResponseHead(writer: *std.Io.Writer, status: []const u8, content_type: []const u8, keep_alive: bool) !void {
+pub fn writeChunkedResponseHead(writer: *std.Io.Writer, status: []const u8, content_type: []const u8, keep_alive: bool) !void {
     try writer.print("HTTP/1.1 {s}\r\nContent-Type: {s}\r\nTransfer-Encoding: chunked\r\nConnection: {s}\r\nCache-Control: no-store\r\n\r\n", .{ status, content_type, if (keep_alive) "keep-alive" else "close" });
 }
 
-fn writeChunkedSequenceResponseHead(writer: *std.Io.Writer, keep_alive: bool, oldest_sequence: u64, newest_sequence: u64) !void {
+pub fn writeChunkedSequenceResponseHead(writer: *std.Io.Writer, keep_alive: bool, oldest_sequence: u64, newest_sequence: u64) !void {
     try writer.print(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: {s}\r\nCache-Control: no-store\r\nX-Monit-Oldest-Sequence: {d}\r\nX-Monit-Newest-Sequence: {d}\r\n\r\n",
         .{ if (keep_alive) "keep-alive" else "close", oldest_sequence, newest_sequence },
@@ -1210,89 +641,6 @@ fn rpcCode(status: []const u8) u32 {
         std.mem.startsWith(u8, status, "415") or
         std.mem.startsWith(u8, status, "501")) return 12; // UNIMPLEMENTED
     return 3; // INVALID_ARGUMENT
-}
-
-fn parseTraceDetailTarget(target: []const u8) ?[16]u8 {
-    const prefix = "/partials/traces/";
-    if (!std.mem.startsWith(u8, target, prefix) or target.len != prefix.len + 32) return null;
-    var trace_id: [16]u8 = undefined;
-    for (&trace_id, 0..) |*byte, index| {
-        const high = hexNibble(target[prefix.len + index * 2]) orelse return null;
-        const low = hexNibble(target[prefix.len + index * 2 + 1]) orelse return null;
-        byte.* = high << 4 | low;
-    }
-    return trace_id;
-}
-
-fn parseTraceLogsTarget(target: []const u8) ?[16]u8 {
-    const prefix = "/partials/traces/";
-    const suffix = "/logs";
-    if (!std.mem.startsWith(u8, target, prefix) or !std.mem.endsWith(u8, target, suffix) or target.len != prefix.len + 32 + suffix.len) return null;
-    var trace_id: [16]u8 = undefined;
-    for (&trace_id, 0..) |*byte, index| {
-        const high = hexNibble(target[prefix.len + index * 2]) orelse return null;
-        const low = hexNibble(target[prefix.len + index * 2 + 1]) orelse return null;
-        byte.* = high << 4 | low;
-    }
-    return trace_id;
-}
-
-fn parseAfterTarget(target: []const u8, path: []const u8) ?u64 {
-    if (!std.mem.startsWith(u8, target, path) or target.len <= path.len) return null;
-    const query = target[path.len..];
-    const prefix = "?after=";
-    if (!std.mem.startsWith(u8, query, prefix)) return null;
-    const raw = query[prefix.len..];
-    if (raw.len == 0 or raw.len > 20) return null;
-    return std.fmt.parseInt(u64, raw, 10) catch null;
-}
-
-fn parseLogDetailTarget(target: []const u8) ?u64 {
-    const prefix = "/partials/logs/";
-    if (!std.mem.startsWith(u8, target, prefix)) return null;
-    const raw = target[prefix.len..];
-    if (raw.len == 0 or raw.len > 20) return null;
-    const sequence = std.fmt.parseInt(u64, raw, 10) catch return null;
-    return if (sequence == 0) null else sequence;
-}
-
-fn parseResourceDetailTarget(target: []const u8) ?u8 {
-    const prefix = "/partials/resources/";
-    if (!std.mem.startsWith(u8, target, prefix)) return null;
-    const raw = target[prefix.len..];
-    if (raw.len == 0 or raw.len > 3) return null;
-    const value = std.fmt.parseInt(u8, raw, 10) catch return null;
-    return if (value == 0) null else value;
-}
-
-fn parseScopeDetailTarget(target: []const u8) ?u8 {
-    const prefix = "/partials/scopes/";
-    if (!std.mem.startsWith(u8, target, prefix)) return null;
-    const raw = target[prefix.len..];
-    if (raw.len == 0 or raw.len > 3) return null;
-    const value = std.fmt.parseInt(u8, raw, 10) catch return null;
-    return if (value == 0) null else value;
-}
-
-fn parseMetricDetailTarget(target: []const u8) ?[16]u8 {
-    const prefix = "/partials/metrics/";
-    if (!std.mem.startsWith(u8, target, prefix) or target.len != prefix.len + 32) return null;
-    var key: [16]u8 = undefined;
-    for (&key, 0..) |*byte, index| {
-        const high = hexNibble(target[prefix.len + index * 2]) orelse return null;
-        const low = hexNibble(target[prefix.len + index * 2 + 1]) orelse return null;
-        byte.* = high << 4 | low;
-    }
-    return key;
-}
-
-fn hexNibble(byte: u8) ?u8 {
-    return switch (byte) {
-        '0'...'9' => byte - '0',
-        'a'...'f' => byte - 'a' + 10,
-        'A'...'F' => byte - 'A' + 10,
-        else => null,
-    };
 }
 
 fn openListener(address: config_mod.Listener) !posix.fd_t {
@@ -1330,62 +678,6 @@ fn installSignalHandlers() void {
 }
 
 const response503 = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-
-test "trace detail target requires one hexadecimal trace id" {
-    const parsed = parseTraceDetailTarget("/partials/traces/0123456789abcdefABCDEF0123456789").?;
-    try std.testing.expectEqual(@as(u8, 0x01), parsed[0]);
-    try std.testing.expectEqual(@as(u8, 0x89), parsed[15]);
-    try std.testing.expect(parseTraceDetailTarget("/partials/traces/not-a-trace") == null);
-    try std.testing.expect(parseTraceDetailTarget("/partials/traces/0123456789abcdefABCDEF0123456789/more") == null);
-}
-
-test "trace log target requires one hexadecimal trace id and logs suffix" {
-    const parsed = parseTraceLogsTarget("/partials/traces/0123456789abcdefABCDEF0123456789/logs").?;
-    try std.testing.expectEqual(@as(u8, 0x01), parsed[0]);
-    try std.testing.expectEqual(@as(u8, 0x89), parsed[15]);
-    try std.testing.expect(parseTraceLogsTarget("/partials/traces/0123456789abcdefABCDEF0123456789") == null);
-    try std.testing.expect(parseTraceLogsTarget("/partials/traces/not-a-trace/logs") == null);
-    try std.testing.expect(parseTraceLogsTarget("/partials/traces/0123456789abcdefABCDEF0123456789/logs/more") == null);
-}
-
-test "resource detail target requires a nonzero byte id" {
-    try std.testing.expectEqual(@as(?u8, 1), parseResourceDetailTarget("/partials/resources/1"));
-    try std.testing.expectEqual(@as(?u8, 255), parseResourceDetailTarget("/partials/resources/255"));
-    try std.testing.expect(parseResourceDetailTarget("/partials/resources/0") == null);
-    try std.testing.expect(parseResourceDetailTarget("/partials/resources/256") == null);
-    try std.testing.expect(parseResourceDetailTarget("/partials/resources/1/more") == null);
-}
-
-test "log detail target requires a nonzero sequence" {
-    try std.testing.expectEqual(@as(?u64, 1), parseLogDetailTarget("/partials/logs/1"));
-    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), parseLogDetailTarget("/partials/logs/18446744073709551615"));
-    try std.testing.expect(parseLogDetailTarget("/partials/logs/0") == null);
-    try std.testing.expect(parseLogDetailTarget("/partials/logs/not-a-sequence") == null);
-    try std.testing.expect(parseLogDetailTarget("/partials/logs/1/more") == null);
-}
-
-test "live update targets require one decimal after cursor" {
-    try std.testing.expectEqual(@as(?u64, 0), parseAfterTarget("/partials/logs?after=0", "/partials/logs"));
-    try std.testing.expectEqual(@as(?u64, 42), parseAfterTarget("/partials/traces?after=42", "/partials/traces"));
-    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), parseAfterTarget("/partials/metrics?after=18446744073709551615", "/partials/metrics"));
-    try std.testing.expect(parseAfterTarget("/partials/logs", "/partials/logs") == null);
-    try std.testing.expect(parseAfterTarget("/partials/logs?after=nope", "/partials/logs") == null);
-    try std.testing.expect(parseAfterTarget("/partials/logs?after=1&more=2", "/partials/logs") == null);
-}
-
-test "scope detail target requires a nonzero byte id" {
-    try std.testing.expectEqual(@as(?u8, 1), parseScopeDetailTarget("/partials/scopes/1"));
-    try std.testing.expectEqual(@as(?u8, 255), parseScopeDetailTarget("/partials/scopes/255"));
-    try std.testing.expect(parseScopeDetailTarget("/partials/scopes/0") == null);
-    try std.testing.expect(parseScopeDetailTarget("/partials/scopes/256") == null);
-}
-
-test "metric detail target requires one hexadecimal series key" {
-    const parsed = parseMetricDetailTarget("/partials/metrics/0123456789abcdefABCDEF0123456789").?;
-    try std.testing.expectEqual(@as(u8, 0x01), parsed[0]);
-    try std.testing.expectEqual(@as(u8, 0x89), parsed[15]);
-    try std.testing.expect(parseMetricDetailTarget("/partials/metrics/not-a-key") == null);
-}
 
 test "bounded connection storage survives churn without growing" {
     var region: [32 * 1024]u8 = undefined;

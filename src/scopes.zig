@@ -1,8 +1,6 @@
 const std = @import("std");
-const html = @import("html.zig");
-const normalized = @import("normalized_span.zig");
-const protobuf = @import("protobuf.zig");
-const templates = @import("templates.zig");
+const protobuf = @import("ingestion/protobuf.zig");
+const trace_ingestion = @import("ingestion/trace_ingestion.zig");
 
 pub const data_capacity = 1024 * 1024;
 pub const descriptor_capacity = 255;
@@ -58,7 +56,7 @@ pub const Registry = struct {
         }
 
         var counter: CountingWriter = .{};
-        try normalized.encodeScope(protobuf_scope, schema_url, &counter);
+        try trace_ingestion.encodeScope(protobuf_scope, schema_url, &counter);
         if (counter.length > self.data.len) {
             self.rejected +|= 1;
             return 0;
@@ -83,7 +81,7 @@ pub const Registry = struct {
         self.compact();
 
         var writer: SliceWriter = .{ .bytes = self.data[self.used..][0..counter.length] };
-        try normalized.encodeScope(protobuf_scope, schema_url, &writer);
+        try trace_ingestion.encodeScope(protobuf_scope, schema_url, &writer);
         std.debug.assert(writer.length == counter.length);
         self.descriptorAt(target).* = .{
             .identity = scope_identity.hash,
@@ -103,9 +101,9 @@ pub const Registry = struct {
         const descriptor = self.descriptors[index];
         const blob = self.data[descriptor.offset..][0..descriptor.length];
         return .{
-            .name = normalized.findField(blob, .scope_name),
-            .version = normalized.findField(blob, .scope_version),
-            .schema_url = normalized.findField(blob, .scope_schema_url),
+            .name = trace_ingestion.findField(blob, .scope_name),
+            .version = trace_ingestion.findField(blob, .scope_version),
+            .schema_url = trace_ingestion.findField(blob, .scope_schema_url),
             .blob = blob,
         };
     }
@@ -193,7 +191,7 @@ fn identity(input: []const u8, schema_url: []const u8) !Identity {
             version = field.value.bytes;
         },
         3 => if (field.wire() == .bytes) {
-            const hash = try normalized.attributes.protobufSemanticHash(field.value.bytes);
+            const hash = try trace_ingestion.attributes.protobufSemanticHash(field.value.bytes);
             attribute_sum[0] +%= hash[0];
             attribute_sum[1] +%= hash[1];
             has_attribute = true;
@@ -225,93 +223,6 @@ fn updateIdentityPart(hash: *std.hash.Wyhash, tag: u8, value: []const u8) void {
     hash.update(value);
 }
 
-const AttributePhase = enum { seek, row_start, key, middle, value, row_end, done };
-
-pub const RenderState = struct {
-    scope_id: u8,
-    part: usize = 0,
-    source_index: usize = 0,
-    attribute_phase: AttributePhase = .seek,
-    attribute_offset: usize = 0,
-    attribute_current: usize = 0,
-};
-
-pub fn beginDetail(scope_id: u8) RenderState {
-    return .{ .scope_id = scope_id };
-}
-
-pub fn renderDetail(registry: *const Registry, state: *RenderState, output: []u8) !struct { length: usize, done: bool } {
-    const parts = try templates.getScopeDetail();
-    const scope = registry.get(state.scope_id);
-    var length: usize = 0;
-    while (state.part < parts.len and length < output.len) {
-        const complete = switch (parts[state.part]) {
-            .blob => |blob| html.copyBytes(blob, &state.source_index, output, &length),
-            .scope_id => copyDecimal(state.scope_id, &state.source_index, output, &length),
-            .scope_name => html.copyEscaped(scope.name, &state.source_index, output, &length),
-            .scope_version => html.copyEscaped(scope.version, &state.source_index, output, &length),
-            .schema_url => html.copyEscaped(scope.schema_url, &state.source_index, output, &length),
-            .attribute_bag => try renderAttributeBag(scope.blob, state, output, &length),
-        };
-        if (!complete) break;
-        state.part += 1;
-        state.source_index = 0;
-    }
-    return .{ .length = length, .done = state.part == parts.len };
-}
-
-fn renderAttributeBag(blob: []const u8, state: *RenderState, output: []u8, length: *usize) !bool {
-    while (length.* < output.len) switch (state.attribute_phase) {
-        .seek => {
-            var iterator: normalized.Iterator = .{ .bytes = blob, .offset = state.attribute_offset };
-            while (try iterator.next()) |field| {
-                const current = state.attribute_offset;
-                state.attribute_offset = iterator.offset;
-                if (field.tag != .scope_attribute) continue;
-                state.attribute_current = current;
-                state.attribute_phase = .row_start;
-                break;
-            } else state.attribute_phase = .done;
-        },
-        .row_start => {
-            if (!html.copyBytes("<div class=\"grid grid-cols-[minmax(12rem,1fr)_minmax(16rem,2fr)] gap-4 px-3 py-2 text-sm\"><code class=\"break-all text-slate-300\">", &state.source_index, output, length)) return false;
-            state.attribute_phase = .key;
-        },
-        .key => {
-            const attribute = try normalized.decodeAttribute((try fieldAt(blob, state.attribute_current)).payload);
-            if (!html.copyEscaped(attribute.key, &state.source_index, output, length)) return false;
-            state.attribute_phase = .middle;
-        },
-        .middle => {
-            if (!html.copyBytes("</code><div class=\"min-w-0 whitespace-pre-wrap break-words font-mono text-slate-200\">", &state.source_index, output, length)) return false;
-            state.attribute_phase = .value;
-        },
-        .value => {
-            const attribute = try normalized.decodeAttribute((try fieldAt(blob, state.attribute_current)).payload);
-            var buffer: [32]u8 = undefined;
-            if (!html.copyEscaped(attribute.valueText(&buffer), &state.source_index, output, length)) return false;
-            state.attribute_phase = .row_end;
-        },
-        .row_end => {
-            if (!html.copyBytes("</div></div>", &state.source_index, output, length)) return false;
-            state.attribute_phase = .seek;
-        },
-        .done => return true,
-    };
-    return false;
-}
-
-fn fieldAt(blob: []const u8, offset: usize) !normalized.Field {
-    var iterator: normalized.Iterator = .{ .bytes = blob, .offset = offset };
-    return (try iterator.next()) orelse error.InvalidNormalizedScope;
-}
-
-fn copyDecimal(value: u8, source_index: *usize, output: []u8, length: *usize) bool {
-    var buffer: [3]u8 = undefined;
-    const bytes = std.fmt.bufPrint(&buffer, "{d}", .{value}) catch unreachable;
-    return html.copyBytes(bytes, source_index, output, length);
-}
-
 const empty_view: View = .{ .name = "", .version = "", .schema_url = "", .blob = "" };
 
 const CountingWriter = struct {
@@ -339,7 +250,7 @@ const CountingWriter = struct {
         return self.length;
     }
     pub fn endLength(_: *CountingWriter, _: usize) !void {}
-    pub fn beginField(self: *CountingWriter, _: normalized.Tag) !usize {
+    pub fn beginField(self: *CountingWriter, _: trace_ingestion.Tag) !usize {
         self.length += 1;
         return self.beginLength();
     }
@@ -393,7 +304,7 @@ const SliceWriter = struct {
         const little = std.mem.nativeToLittle(u32, @as(u32, @intCast(self.length - start)));
         @memcpy(self.bytes[start - 4 ..][0..4], std.mem.asBytes(&little));
     }
-    pub fn beginField(self: *SliceWriter, tag: normalized.Tag) !usize {
+    pub fn beginField(self: *SliceWriter, tag: trace_ingestion.Tag) !usize {
         try self.writeByte(@intFromEnum(tag));
         return self.beginLength();
     }
@@ -415,41 +326,4 @@ const SliceWriter = struct {
 
 fn hexDigit(value: u8) u8 {
     return "0123456789abcdef"[value & 0xf];
-}
-
-test "registry deduplicates semantic scope identity" {
-    const memory = try std.testing.allocator.alloc(u8, memoryCapacity());
-    defer std.testing.allocator.free(memory);
-    var registry = try Registry.init(memory);
-    const scope = "\x0a\x0bmonit-smoke\x12\x05" ++ "1.2.3";
-    const first = try registry.resolve(scope, "https://opentelemetry.io/schemas/1.40.0");
-    const second = try registry.resolve(scope, "https://opentelemetry.io/schemas/1.40.0");
-    try std.testing.expectEqual(first, second);
-    try std.testing.expectEqualStrings("monit-smoke", registry.get(first).name);
-    try std.testing.expectEqualStrings("1.2.3", registry.get(first).version);
-    try std.testing.expectEqual(@as(usize, 1024 * 1024), registry.data.len);
-}
-
-test "scope detail streams identity and normalized attributes" {
-    const memory = try std.testing.allocator.alloc(u8, memoryCapacity());
-    defer std.testing.allocator.free(memory);
-    var registry = try Registry.init(memory);
-    const id = try registry.resolve("\x0a\x05meter\x1a\x10\x0a\x0ascope.flag\x12\x02\x10\x01", "schema.example/v1");
-    try templates.init(std.testing.allocator, std.testing.io);
-    defer templates.deinit();
-    var state = beginDetail(id);
-    var complete: [8192]u8 = undefined;
-    var complete_length: usize = 0;
-    var chunk: [97]u8 = undefined;
-    while (true) {
-        const result = try renderDetail(&registry, &state, &chunk);
-        @memcpy(complete[complete_length..][0..result.length], chunk[0..result.length]);
-        complete_length += result.length;
-        if (result.done) break;
-    }
-    const rendered = complete[0..complete_length];
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "id=\"scope-dialog\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "meter") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "scope.flag") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "schema.example/v1") != null);
 }

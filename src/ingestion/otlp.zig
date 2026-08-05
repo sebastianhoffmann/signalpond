@@ -1,4 +1,6 @@
 const std = @import("std");
+const http1 = @import("../http1.zig");
+const server_mod = @import("../server.zig");
 const protobuf = @import("protobuf.zig");
 
 pub const Signal = enum { logs, traces, metrics };
@@ -76,6 +78,207 @@ const Kind = enum {
 };
 
 const Packed = enum { none, varint, fixed32, fixed64 };
+
+fn decompressGzip(input: []const u8, output: []u8) error{ InvalidGzip, OutputTooLarge }![]const u8 {
+    var input_reader: std.Io.Reader = .fixed(input);
+    var output_writer: std.Io.Writer = .fixed(output);
+    var decoder: std.compress.flate.Decompress = .init(&input_reader, .gzip, &.{});
+    _ = decoder.reader.streamRemaining(&output_writer) catch |err| switch (err) {
+        error.WriteFailed => return error.OutputTooLarge,
+        error.ReadFailed => return error.InvalidGzip,
+    };
+    if (input_reader.seek != input_reader.end) return error.InvalidGzip;
+    return output_writer.buffered();
+}
+
+pub fn handleHead(self: *server_mod.Server, index: usize, head: http1.Head, head_len: usize) void {
+    const signal: Signal = if (std.mem.eql(u8, head.target, "/v1/logs"))
+        .logs
+    else if (std.mem.eql(u8, head.target, "/v1/traces"))
+        .traces
+    else if (std.mem.eql(u8, head.target, "/v1/metrics"))
+        .metrics
+    else {
+        self.discardInput(index, head_len, 0);
+        self.prepareProtocolError(index, "404 Not Found", "unknown OTLP endpoint", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+        return;
+    };
+    if (head.method != .POST) {
+        self.discardInput(index, head_len, 0);
+        self.prepareProtocolError(index, "405 Method Not Allowed", "OTLP endpoints require POST", false, .close);
+        return;
+    }
+    if (head.has_transfer_encoding) {
+        self.discardInput(index, head_len, 0);
+        self.prepareProtocolError(index, "501 Not Implemented", "chunked request bodies are not supported", false, .close);
+        return;
+    }
+    const content_length = head.content_length orelse {
+        self.discardInput(index, head_len, 0);
+        self.prepareProtocolError(index, "411 Length Required", "Content-Length is required", false, .close);
+        return;
+    };
+    if (content_length > self.config.max_request_bytes) {
+        self.discardInput(index, head_len, 0);
+        self.prepareProtocolError(index, "413 Content Too Large", "request body exceeds configured limit", false, .close);
+        return;
+    }
+    if (!head.content_type_protobuf) {
+        self.discardInput(index, head_len, 0);
+        self.prepareProtocolError(index, "415 Unsupported Media Type", "expected application/x-protobuf", false, .close);
+        return;
+    }
+    if (head.content_encoding == .unsupported) {
+        self.discardInput(index, head_len, 0);
+        self.prepareProtocolError(index, "415 Unsupported Media Type", "expected identity or gzip content encoding", false, .close);
+        return;
+    }
+    const slot = self.acquireBodySlot(index) orelse {
+        self.discardInput(index, head_len, 0);
+        self.counters.rejected_connections += 1;
+        self.prepareProtocolError(index, "503 Service Unavailable", "no ingestion slot available", false, .close);
+        return;
+    };
+    const conn = &self.connections[index];
+    conn.body_slot = slot;
+    conn.body_expected = content_length;
+    conn.body_len = 0;
+    conn.signal = signal;
+    conn.content_encoding = head.content_encoding;
+    const extra = conn.input_len - head_len;
+    const initial = @min(extra, content_length);
+    if (initial != 0) @memcpy(self.bodyBuffer(slot)[0..initial], self.inputBuffer(index)[head_len..][0..initial]);
+    conn.body_len = initial;
+    self.discardInput(index, head_len, initial);
+
+    if (content_length == initial) {
+        process(self, index);
+    } else if (head.expect_continue) {
+        self.prepareRaw(index, "HTTP/1.1 100 Continue\r\n\r\n", &.{}, .read_body);
+    } else {
+        conn.state = .reading_body;
+    }
+}
+
+pub fn process(self: *server_mod.Server, index: usize) void {
+    const conn = &self.connections[index];
+    const wire_body = self.bodyBuffer(conn.body_slot.?)[0..conn.body_len];
+    const body = switch (conn.content_encoding) {
+        .identity => wire_body,
+        .gzip => decompressGzip(wire_body, self.decodedBodyBuffer(conn.body_slot.?)) catch |err| {
+            self.counters.bad_requests += 1;
+            self.releaseBodySlot(index);
+            const status = if (err == error.OutputTooLarge) "413 Content Too Large" else "400 Bad Request";
+            self.prepareProtocolError(index, status, @errorName(err), conn.keep_alive, if (conn.keep_alive) .keep_alive else .close);
+            return;
+        },
+        .unsupported => unreachable,
+    };
+    _ = decode(conn.signal, body, .{}) catch |err| {
+        self.counters.bad_requests += 1;
+        self.releaseBodySlot(index);
+        self.prepareProtocolError(index, "400 Bad Request", @errorName(err), conn.keep_alive, if (conn.keep_alive) .keep_alive else .close);
+        return;
+    };
+    var sink: StoreSink = .{ .server = self };
+    visitItems(conn.signal, body, &sink) catch |err| {
+        self.counters.bad_requests += 1;
+        self.releaseBodySlot(index);
+        self.prepareProtocolError(index, "400 Bad Request", @errorName(err), conn.keep_alive, if (conn.keep_alive) .keep_alive else .close);
+        return;
+    };
+    self.releaseBodySlot(index);
+    var response: [512]u8 = undefined;
+    const message = if (sink.rejected == 0) "" else "items exceeded the configured per-store capacity";
+    const encoded = encodeSuccess(&response, sink.rejected, message) catch &.{};
+    self.prepareInlineResponse(index, "200 OK", "application/x-protobuf", encoded, true, conn.keep_alive, if (conn.keep_alive) .keep_alive else .close);
+}
+
+const StoreSink = struct {
+    server: *server_mod.Server,
+    rejected: u64 = 0,
+    resource: []const u8 = &.{},
+    resource_id: u8 = 0,
+    resource_initialized: bool = false,
+    scope: []const u8 = &.{},
+    scope_schema_url: []const u8 = &.{},
+    scope_id: u8 = 0,
+    scope_initialized: bool = false,
+
+    pub fn onItem(self: *StoreSink, item: Item) !void {
+        const resource_id = try self.resolveResource(item.resource);
+        const scope_id = try self.resolveScope(item.scope, item.scope_schema_url);
+        const accepted = switch (item.signal) {
+            .logs => self.server.logs_store.insert(.{
+                .resource_id = resource_id,
+                .scope_id = scope_id,
+                .record = item.record,
+                .timestamp = item.timestamp,
+                .observed_timestamp = item.end_timestamp,
+                .trace_id = item.key,
+                .span_id = item.secondary,
+                .severity = item.severity,
+            }),
+            .traces => self.server.traces_store.insert(.{
+                .resource_id = resource_id,
+                .scope_id = scope_id,
+                .record = item.record,
+                .trace_id = item.key,
+                .span_id = item.secondary,
+                .parent_span_id = item.parent_span_id,
+                .start_timestamp = item.timestamp,
+                .end_timestamp = item.end_timestamp,
+                .kind = item.kind,
+            }),
+            .metrics => self.server.metrics_store.insert(.{
+                .resource_id = resource_id,
+                .scope_id = scope_id,
+                .name = item.metric_name,
+                .description = item.metric_description,
+                .unit = item.metric_unit,
+                .point = item.record,
+                .timestamp = item.end_timestamp,
+                .start_timestamp = item.timestamp,
+                .kind = item.kind,
+                .temporality = item.metric_temporality,
+                .monotonic = item.metric_monotonic,
+            }),
+        };
+        _ = accepted catch {
+            self.rejected +|= 1;
+            switch (item.signal) {
+                .logs => self.server.counters.rejected_logs +|= 1,
+                .traces => self.server.counters.rejected_spans +|= 1,
+                .metrics => self.server.counters.rejected_metric_points +|= 1,
+            }
+            return;
+        };
+        switch (item.signal) {
+            .logs => self.server.counters.accepted_logs +|= 1,
+            .traces => self.server.counters.accepted_spans +|= 1,
+            .metrics => self.server.counters.accepted_metric_points +|= 1,
+        }
+    }
+
+    fn resolveResource(self: *StoreSink, resource: []const u8) !u8 {
+        if (!self.resource_initialized or self.resource.ptr != resource.ptr or self.resource.len != resource.len) {
+            self.resource = resource;
+            self.resource_id = try self.server.resources.resolve(resource);
+            self.resource_initialized = true;
+        }
+        return self.resource_id;
+    }
+
+    fn resolveScope(self: *StoreSink, scope: []const u8, schema_url: []const u8) !u8 {
+        if (!self.scope_initialized or self.scope.ptr != scope.ptr or self.scope.len != scope.len or self.scope_schema_url.ptr != schema_url.ptr or self.scope_schema_url.len != schema_url.len) {
+            self.scope = scope;
+            self.scope_schema_url = schema_url;
+            self.scope_id = try self.server.scopes.resolve(scope, schema_url);
+            self.scope_initialized = true;
+        }
+        return self.scope_id;
+    }
+};
 
 const Rule = struct {
     wires: u8,
@@ -577,7 +780,7 @@ test "item visitor emits stock exporter records and points" {
 }
 
 test "stock exporter metric points enter deduplicated metric storage" {
-    const metric_storage = @import("metrics.zig");
+    const metric_storage = @import("../metrics.zig");
     const fixtures = @import("otlp_dotnet_fixture");
     var metadata: [64 * 1024]u8 = undefined;
     var metric_store = try metric_storage.Store.init(&metadata, std.heap.pageSize());
@@ -613,10 +816,10 @@ test "stock exporter metric points enter deduplicated metric storage" {
 }
 
 test "stock exporter spans enter normalized trace storage" {
-    const trace_storage = @import("traces.zig");
-    const normalized_span = @import("normalized_span.zig");
-    const resource_storage = @import("resources.zig");
-    const scope_storage = @import("scopes.zig");
+    const trace_storage = @import("../traces.zig");
+    const trace_ingestion = @import("trace_ingestion.zig");
+    const resource_storage = @import("../resources.zig");
+    const scope_storage = @import("../scopes.zig");
     const fixtures = @import("otlp_dotnet_fixture");
     var metadata: [64 * 1024]u8 = undefined;
     var trace_store = try trace_storage.Store.init(&metadata, std.heap.pageSize());
@@ -652,18 +855,18 @@ test "stock exporter spans enter normalized trace storage" {
 
     try std.testing.expectEqual(@as(usize, 1), trace_store.count);
     const view = trace_store.get(trace_store.newestHandle().?).?;
-    try std.testing.expectEqualStrings("stock-dotnet-span", normalized_span.findField(view.blob, .name));
-    try std.testing.expectEqualStrings("", normalized_span.findField(view.blob, .scope_name));
+    try std.testing.expectEqualStrings("stock-dotnet-span", trace_ingestion.findField(view.blob, .name));
+    try std.testing.expectEqualStrings("", trace_ingestion.findField(view.blob, .scope_name));
     try std.testing.expectEqualStrings("monit-smoke", scopes.get(view.descriptor.scope_id).name);
     try std.testing.expect(view.blob.len < fixtures.traces.len);
     try std.testing.expectEqualStrings("unknown_service:monit-dotnet-smoke", resources.get(view.descriptor.resource_id).service_name);
 }
 
 test "stock exporter logs use global resource and scope registries" {
-    const log_storage = @import("logs.zig");
-    const normalized_log = @import("normalized_log.zig");
-    const resource_storage = @import("resources.zig");
-    const scope_storage = @import("scopes.zig");
+    const log_storage = @import("../logs.zig");
+    const log_ingestion = @import("log_ingestion.zig");
+    const resource_storage = @import("../resources.zig");
+    const scope_storage = @import("../scopes.zig");
     const fixtures = @import("otlp_dotnet_fixture");
     var metadata: [64 * 1024]u8 = undefined;
     var log_store = try log_storage.Store.init(&metadata, std.heap.pageSize());
@@ -698,8 +901,8 @@ test "stock exporter logs use global resource and scope registries" {
 
     try std.testing.expectEqual(@as(usize, 1), log_store.count);
     const view = log_store.get(log_store.newestHandle().?).?;
-    try std.testing.expectEqualStrings("stock-dotnet-log", normalized_log.findField(view.blob, .body));
-    try std.testing.expectEqualStrings("Information", normalized_log.findField(view.blob, .severity_text));
+    try std.testing.expectEqualStrings("stock-dotnet-log", log_ingestion.findField(view.blob, .body));
+    try std.testing.expectEqualStrings("Information", log_ingestion.findField(view.blob, .severity_text));
     try std.testing.expectEqualStrings("monit-smoke", scopes.get(view.descriptor.scope_id).name);
     try std.testing.expectEqualStrings("unknown_service:monit-dotnet-smoke", resources.get(view.descriptor.resource_id).service_name);
     try std.testing.expect(view.blob.len < fixtures.logs.len);

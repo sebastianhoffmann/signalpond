@@ -1,12 +1,12 @@
 const std = @import("std");
 const config_mod = @import("config.zig");
-const html = @import("html.zig");
+const html = @import("ui/html.zig");
 const logs = @import("logs.zig");
 const memory = @import("memory.zig");
 const metrics = @import("metrics.zig");
 const server_mod = @import("server.zig");
 const scopes = @import("scopes.zig");
-const templates = @import("templates.zig");
+const templates = @import("ui/templates.zig");
 const traces = @import("traces.zig");
 
 pub fn main(init: std.process.Init) !void {
