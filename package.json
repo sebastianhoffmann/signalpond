@@ -2,9 +2,7 @@
   "name": "monit-ui",
   "private": true,
   "scripts": {
-    "css:watch": "tailwindcss -i web/input.css -o web/app.css --watch=always",
-    "css:build": "tailwindcss -i web/input.css -o web/app.css --minify",
-    "dev": "bun tools/dev.ts"
+    "css:watch": "tailwindcss -i web/input.css -o web/app.css --watch=always"
   },
   "devDependencies": {
     "@tailwindcss/cli": "^4.1.0",
