@@ -492,7 +492,7 @@ fn renderTraceItem(store: *const Store, registry: *const resources.Registry, sco
             .scope_version => html.copyEscaped(scope.version, &state.source_index, output, length),
             .status => html.copyEscaped(statusName(view.descriptor.status), &state.source_index, output, length),
             .http_status => copyPageOptionalDecimal(view.descriptor.http_status, state, output, length),
-            .http_method, .http_route, .db_system, .db_operation, .db_namespace, .db_query, .attribute_bags => true,
+            .http_method, .http_route, .db_system, .db_operation, .db_namespace, .db_query, .events, .attribute_bags => true,
             .trace_id => html.copyHex(&view.descriptor.trace_id, &state.source_index, output, length),
             .span_id => html.copyHex(&view.descriptor.span_id, &state.source_index, output, length),
             .parent_span_id => html.copyHex(&view.descriptor.parent_span_id, &state.source_index, output, length),
@@ -519,6 +519,7 @@ fn copyPageOptionalDecimal(value: u16, state: *RenderState, output: []u8, length
 
 const DetailPhase = enum { template_before_loop, spans, gap, template_after_loop, done };
 const AttributePhase = enum { start, seek, row_start, key, middle, value, row_end, finish, done };
+const EventPhase = enum { start, seek, card_start, time_attribute, time_middle, time_text, name_start, name, header_end, attributes_start, attribute_seek, attribute_row_start, attribute_key, attribute_middle, attribute_value, attribute_row_end, attributes_end, dropped, card_end, finish, done };
 
 pub const DetailRenderState = struct {
     next: ?types.Handle,
@@ -530,6 +531,11 @@ pub const DetailRenderState = struct {
     attribute_phase: AttributePhase = .start,
     attribute_offset: usize = 0,
     attribute_current: usize = 0,
+    event_phase: EventPhase = .start,
+    event_offset: usize = 0,
+    event_current: usize = 0,
+    event_attribute_offset: usize = 0,
+    event_attribute_current: usize = 0,
 };
 
 pub fn beginDetail(store: *const Store, trace_id: [16]u8) ?DetailRenderState {
@@ -560,6 +566,11 @@ pub fn renderDetail(store: *const Store, registry: *const resources.Registry, sc
                 state.attribute_phase = .start;
                 state.attribute_offset = 0;
                 state.attribute_current = 0;
+                state.event_phase = .start;
+                state.event_offset = 0;
+                state.event_current = 0;
+                state.event_attribute_offset = 0;
+                state.event_attribute_current = 0;
             }
             try assets.ensureTraceDetailSpan();
             if (!try renderDetailSpan(store, registry, scope_registry, assets.trace_detail_span.parts, state, output, &length)) break;
@@ -623,6 +634,7 @@ fn renderDetailSpan(store: *const Store, registry: *const resources.Registry, sc
             .db_operation => html.copyEscaped(attributeValue(view.blob, .span_attribute, &.{"db.operation.name"}), &state.source_index, output, length),
             .db_namespace => html.copyEscaped(attributeValue(view.blob, .span_attribute, &.{ "db.namespace", "db.name" }), &state.source_index, output, length),
             .db_query => html.copyEscaped(attributeValue(view.blob, .span_attribute, &.{ "db.query.text", "db.statement" }), &state.source_index, output, length),
+            .events => try renderEvents(view.blob, state, output, length),
             .attribute_bags => try renderAttributeBags(view.blob, state, output, length),
             .trace_id => html.copyHex(&view.descriptor.trace_id, &state.source_index, output, length),
             .span_id => html.copyHex(&view.descriptor.span_id, &state.source_index, output, length),
@@ -708,6 +720,145 @@ fn renderAttributeBags(span_blob: []const u8, state: *DetailRenderState, output:
         .done => return true,
     };
     return false;
+}
+
+fn renderEvents(span_blob: []const u8, state: *DetailRenderState, output: []u8, length: *usize) !bool {
+    while (length.* < output.len) switch (state.event_phase) {
+        .start => {
+            var iterator: normalized.Iterator = .{ .bytes = span_blob };
+            var found = false;
+            while (try iterator.next()) |field| if (field.tag == .event) {
+                found = true;
+                break;
+            };
+            if (!found) {
+                state.event_phase = .done;
+                continue;
+            }
+            if (!html.copyBytes("<section class=\"mt-3\"><h4 class=\"font-medium text-slate-300\">Events</h4><div class=\"mt-2 space-y-2\">", &state.source_index, output, length)) return false;
+            state.event_phase = .seek;
+        },
+        .seek => {
+            var iterator: normalized.Iterator = .{ .bytes = span_blob, .offset = state.event_offset };
+            while (try iterator.next()) |field| {
+                const current = state.event_offset;
+                state.event_offset = iterator.offset;
+                if (field.tag != .event) continue;
+                state.event_current = current;
+                state.event_attribute_offset = 0;
+                state.event_phase = .card_start;
+                break;
+            } else state.event_phase = .finish;
+        },
+        .card_start => {
+            const event = try normalized.decodeEvent((try normalizedFieldAt(span_blob, state.event_current)).payload);
+            const is_exception = std.mem.eql(u8, event.name, "exception") or std.mem.endsWith(u8, event.name, ".exception");
+            const prefix = if (is_exception)
+                "<article class=\"rounded border border-slate-800 bg-slate-900/60 p-3\"><header class=\"flex flex-wrap items-baseline gap-2\"><span class=\"text-xs font-semibold uppercase tracking-wide text-red-400\">Exception</span><time class=\"ml-auto text-xs text-slate-500\" data-unix-nano=\""
+            else
+                "<article class=\"rounded border border-slate-800 bg-slate-900/60 p-3\"><header class=\"flex flex-wrap items-baseline gap-2\"><span class=\"text-xs font-semibold uppercase tracking-wide text-slate-500\">Event</span><time class=\"ml-auto text-xs text-slate-500\" data-unix-nano=\"";
+            if (!html.copyBytes(prefix, &state.source_index, output, length)) return false;
+            state.event_phase = .time_attribute;
+        },
+        .time_attribute => {
+            const event = try normalized.decodeEvent((try normalizedFieldAt(span_blob, state.event_current)).payload);
+            if (!copyDetailDecimal(event.timestamp, state, output, length)) return false;
+            state.event_phase = .time_middle;
+        },
+        .time_middle => {
+            if (!html.copyBytes("\">", &state.source_index, output, length)) return false;
+            state.event_phase = .time_text;
+        },
+        .time_text => {
+            const event = try normalized.decodeEvent((try normalizedFieldAt(span_blob, state.event_current)).payload);
+            if (!copyDetailDecimal(event.timestamp, state, output, length)) return false;
+            state.event_phase = .name_start;
+        },
+        .name_start => {
+            if (!html.copyBytes("</time></header><h5 class=\"mt-2 font-medium text-slate-100\">", &state.source_index, output, length)) return false;
+            state.event_phase = .name;
+        },
+        .name => {
+            const event = try normalized.decodeEvent((try normalizedFieldAt(span_blob, state.event_current)).payload);
+            if (!html.copyEscaped(if (event.name.len == 0) "Unnamed event" else event.name, &state.source_index, output, length)) return false;
+            state.event_phase = .header_end;
+        },
+        .header_end => {
+            if (!html.copyBytes("</h5>", &state.source_index, output, length)) return false;
+            state.event_phase = .attributes_start;
+        },
+        .attributes_start => {
+            const payload = (try normalizedFieldAt(span_blob, state.event_current)).payload;
+            var iterator: normalized.EventAttributeIterator = .{ .payload = payload };
+            if (try iterator.next() == null) {
+                state.event_phase = .dropped;
+                continue;
+            }
+            if (!html.copyBytes("<dl class=\"mt-2 grid grid-cols-[max-content_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs\">", &state.source_index, output, length)) return false;
+            state.event_phase = .attribute_seek;
+        },
+        .attribute_seek => {
+            const payload = (try normalizedFieldAt(span_blob, state.event_current)).payload;
+            var iterator: normalized.EventAttributeIterator = .{ .payload = payload, .offset = state.event_attribute_offset };
+            const current = state.event_attribute_offset;
+            if (try iterator.next()) |_| {
+                state.event_attribute_offset = iterator.offset;
+                state.event_attribute_current = current;
+                state.event_phase = .attribute_row_start;
+            } else state.event_phase = .attributes_end;
+        },
+        .attribute_row_start => {
+            if (!html.copyBytes("<dt><code class=\"break-all text-slate-500\">", &state.source_index, output, length)) return false;
+            state.event_phase = .attribute_key;
+        },
+        .attribute_key => {
+            const attribute = try normalized.decodeAttribute(try eventAttributeAt((try normalizedFieldAt(span_blob, state.event_current)).payload, state.event_attribute_current));
+            if (!html.copyEscaped(attribute.key, &state.source_index, output, length)) return false;
+            state.event_phase = .attribute_middle;
+        },
+        .attribute_middle => {
+            if (!html.copyBytes("</code></dt><dd class=\"min-w-0 whitespace-pre-wrap break-words font-mono text-slate-200\">", &state.source_index, output, length)) return false;
+            state.event_phase = .attribute_value;
+        },
+        .attribute_value => {
+            const attribute = try normalized.decodeAttribute(try eventAttributeAt((try normalizedFieldAt(span_blob, state.event_current)).payload, state.event_attribute_current));
+            var value_buffer: [32]u8 = undefined;
+            if (!html.copyEscaped(attribute.valueText(&value_buffer), &state.source_index, output, length)) return false;
+            state.event_phase = .attribute_row_end;
+        },
+        .attribute_row_end => {
+            if (!html.copyBytes("</dd>", &state.source_index, output, length)) return false;
+            state.event_phase = .attribute_seek;
+        },
+        .attributes_end => {
+            if (!html.copyBytes("</dl>", &state.source_index, output, length)) return false;
+            state.event_phase = .dropped;
+        },
+        .dropped => {
+            const event = try normalized.decodeEvent((try normalizedFieldAt(span_blob, state.event_current)).payload);
+            if (event.dropped_attributes != 0) {
+                var buffer: [96]u8 = undefined;
+                const notice = std.fmt.bufPrint(&buffer, "<p class=\"mt-2 text-xs text-slate-500\">{d} attributes dropped</p>", .{event.dropped_attributes}) catch return error.InvalidNormalizedSpan;
+                if (!html.copyBytes(notice, &state.source_index, output, length)) return false;
+            }
+            state.event_phase = .card_end;
+        },
+        .card_end => {
+            if (!html.copyBytes("</article>", &state.source_index, output, length)) return false;
+            state.event_phase = .seek;
+        },
+        .finish => {
+            if (!html.copyBytes("</div></section>", &state.source_index, output, length)) return false;
+            state.event_phase = .done;
+        },
+        .done => return true,
+    };
+    return false;
+}
+
+fn eventAttributeAt(payload: []const u8, offset: usize) ![]const u8 {
+    var iterator: normalized.EventAttributeIterator = .{ .payload = payload, .offset = offset };
+    return (try iterator.next()) orelse error.InvalidNormalizedSpan;
 }
 
 fn normalizedFieldAt(blob: []const u8, offset: usize) !normalized.Field {
@@ -915,6 +1066,10 @@ test "trace detail streams every retained span for one trace" {
     const root_record = "\x2a\x04root" ++
         "\x4a\x20\x0a\x19http.response.status_code\x12\x03\x18\x94\x03" ++
         "\x4a\x1b\x0a\x0ddb.query.text\x12\x0a\x0a\x08select 1" ++
+        "\x5a\x65\x09\x7b\x00\x00\x00\x00\x00\x00\x00\x12\x09exception" ++
+        "\x1a\x22\x0a\x11exception.message\x12\x0d\x0a\x0bbad <thing>" ++
+        "\x1a\x29\x0a\x14exception.stacktrace\x12\x11\x0a\x0fline 1\nline <2>" ++
+        "\x20\x02" ++
         "\x7a\x02\x18\x02";
     _ = try store.insert(.{
         .resource_id = resource_id,
@@ -963,6 +1118,12 @@ test "trace detail streams every retained span for one trace" {
     try std.testing.expect(std.mem.indexOf(u8, detail, "Microsoft.AspNetCore.Hosting") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "select 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "http.response.status_code") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail, ">Events</h4>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail, ">Exception</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail, ">exception</h5>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail, "bad &lt;thing&gt;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail, "line 1\nline &lt;2&gt;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail, "2 attributes dropped") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "Resource protobuf") == null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "telemetry.sdk.name") == null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "opentelemetry") == null);

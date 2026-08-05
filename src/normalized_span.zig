@@ -167,6 +167,62 @@ pub fn findAttribute(bytes: []const u8, tag: Tag, keys: []const []const u8) ?Att
     return null;
 }
 
+pub const Event = struct {
+    timestamp: u64 = 0,
+    name: []const u8 = &.{},
+    dropped_attributes: u64 = 0,
+};
+
+pub fn decodeEvent(payload: []const u8) !Event {
+    var result: Event = .{};
+    var offset: usize = 0;
+    while (offset < payload.len) {
+        const tag = payload[offset];
+        offset += 1;
+        switch (tag) {
+            1, 4 => {
+                if (payload.len - offset < 8) return error.InvalidNormalizedSpan;
+                const value: *align(1) const u64 = @ptrCast(payload[offset..][0..8]);
+                if (tag == 1)
+                    result.timestamp = std.mem.littleToNative(u64, value.*)
+                else
+                    result.dropped_attributes = std.mem.littleToNative(u64, value.*);
+                offset += 8;
+            },
+            2, 3 => {
+                const value = try readString(payload, &offset);
+                if (tag == 2) result.name = value;
+            },
+            else => return error.InvalidNormalizedSpan,
+        }
+    }
+    return result;
+}
+
+pub const EventAttributeIterator = struct {
+    payload: []const u8,
+    offset: usize = 0,
+
+    pub fn next(self: *EventAttributeIterator) !?[]const u8 {
+        while (self.offset < self.payload.len) {
+            const tag = self.payload[self.offset];
+            self.offset += 1;
+            switch (tag) {
+                1, 4 => {
+                    if (self.payload.len - self.offset < 8) return error.InvalidNormalizedSpan;
+                    self.offset += 8;
+                },
+                2, 3 => {
+                    const value = try readString(self.payload, &self.offset);
+                    if (tag == 3) return value;
+                },
+                else => return error.InvalidNormalizedSpan,
+            }
+        }
+        return null;
+    }
+};
+
 fn readString(bytes: []const u8, offset: *usize) ![]const u8 {
     if (bytes.len - offset.* < 4) return error.InvalidNormalizedSpan;
     const length = readU32(bytes[offset.*..][0..4]);
