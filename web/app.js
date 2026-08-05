@@ -168,7 +168,11 @@ function decorateTelemetry(root = document) {
     link.classList.add("text-slate-400");
   }
   for (const section of root.querySelectorAll("[data-special-section]")) {
-    const populated = [...section.querySelectorAll("[data-special-value]")]
+    const required = [...section.querySelectorAll("[data-special-required]")];
+    const values = required.length > 0
+      ? required
+      : [...section.querySelectorAll("[data-special-value]")];
+    const populated = values
       .some((value) => value.textContent.trim() !== "");
     section.hidden = !populated;
   }
@@ -209,10 +213,11 @@ async function loadRelatedLogs(traceId, dialog) {
     if (!response.ok) throw new Error("request failed");
     const html = await response.text();
     if (html.trim() === "") {
-      container.innerHTML = '<p class="text-sm text-slate-500">No related logs are currently retained.</p>';
       return;
     }
     container.innerHTML = html;
+    const section = container.closest("[data-trace-related-logs-section]");
+    if (section) section.hidden = false;
     formatTimestamps(container);
     decorateTelemetry(container);
   } catch {

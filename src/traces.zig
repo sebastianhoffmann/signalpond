@@ -725,13 +725,7 @@ fn renderAttributeBags(span_blob: []const u8, state: *DetailRenderState, output:
 fn renderEvents(span_blob: []const u8, state: *DetailRenderState, output: []u8, length: *usize) !bool {
     while (length.* < output.len) switch (state.event_phase) {
         .start => {
-            var iterator: normalized.Iterator = .{ .bytes = span_blob };
-            var found = false;
-            while (try iterator.next()) |field| if (field.tag == .event) {
-                found = true;
-                break;
-            };
-            if (!found) {
+            if (!try hasRenderableEvents(span_blob)) {
                 state.event_phase = .done;
                 continue;
             }
@@ -854,6 +848,20 @@ fn renderEvents(span_blob: []const u8, state: *DetailRenderState, output: []u8, 
         .done => return true,
     };
     return false;
+}
+
+fn hasRenderableEvents(span_blob: []const u8) !bool {
+    var iterator: normalized.Iterator = .{ .bytes = span_blob };
+    var count: usize = 0;
+    var only_event_is_first_response = false;
+    while (try iterator.next()) |field| {
+        if (field.tag != .event) continue;
+        count += 1;
+        if (count > 1) return true;
+        const event = try normalized.decodeEvent(field.payload);
+        only_event_is_first_response = std.mem.eql(u8, event.name, "received-first-response");
+    }
+    return count == 1 and !only_event_is_first_response;
 }
 
 fn eventAttributeAt(payload: []const u8, offset: usize) ![]const u8 {
@@ -1129,6 +1137,15 @@ test "trace detail streams every retained span for one trace" {
     try std.testing.expect(std.mem.indexOf(u8, detail, "telemetry.sdk.name") == null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "opentelemetry") == null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "##") == null);
+}
+
+test "a lone Npgsql first response event is not rendered" {
+    const first_response = "\x09\x1c\x00\x00\x00\x02\x17\x00\x00\x00received-first-response";
+    const exception = "\x09\x0e\x00\x00\x00\x02\x09\x00\x00\x00exception";
+    try std.testing.expect(!try hasRenderableEvents(""));
+    try std.testing.expect(!try hasRenderableEvents(first_response));
+    try std.testing.expect(try hasRenderableEvents(exception));
+    try std.testing.expect(try hasRenderableEvents(first_response ++ exception));
 }
 
 test "resource display fields decode string attributes" {

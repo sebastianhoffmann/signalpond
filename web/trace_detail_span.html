@@ -1,5 +1,5 @@
 <details data-trace-span data-span-id="##SPAN_ID##" data-parent-span-id="##PARENT_SPAN_ID##" data-start="##START_TIMESTAMP##" data-end="##END_TIMESTAMP##" class="group rounded border border-slate-800 bg-slate-950/50">
-  <summary class="grid cursor-pointer list-none grid-cols-[minmax(16rem,2fr)_minmax(8rem,1fr)_7rem_minmax(18rem,3fr)_1.5rem] items-center gap-4 px-3 py-2 outline-none hover:bg-slate-900/70 focus:ring-2 focus:ring-inset focus:ring-sky-500 [&::-webkit-details-marker]:hidden">
+  <summary class="grid cursor-pointer list-none grid-cols-[minmax(16rem,2fr)_minmax(8rem,1fr)_7rem_minmax(18rem,3fr)_1.5rem] items-center gap-4 px-3 py-2 outline-none hover:bg-slate-900/70 [&::-webkit-details-marker]:hidden">
     <div class="min-w-0" style="padding-left: calc(var(--span-depth, 0) * 1.25rem)">
       <div class="truncate font-medium text-slate-100" title="##NAME##">##NAME##</div>
       <div class="truncate font-mono text-xs text-slate-600">##SPAN_ID##</div>
@@ -35,7 +35,7 @@
         <span data-special-value class="text-sm text-slate-400">##DB_NAMESPACE##</span>
         <span data-special-value class="text-sm font-medium text-sky-300">##DB_OPERATION##</span>
       </div>
-      <pre data-special-value class="mt-2 overflow-x-auto whitespace-pre-wrap break-words rounded bg-slate-950 p-3 font-mono text-sm text-slate-100">##DB_QUERY##</pre>
+      <pre data-special-value data-special-required class="mt-2 overflow-x-auto whitespace-pre-wrap break-words rounded bg-slate-950 p-3 font-mono text-sm text-slate-100">##DB_QUERY##</pre>
     </section>
     ##EVENTS##
     <section class="mt-3 text-xs text-slate-400">

@@ -2,6 +2,10 @@
 
 @source "./*.html";
 
+html:has(dialog[open]) {
+  overflow: hidden;
+}
+
 @keyframes monit-live-added {
   0%, 10% {
     box-shadow: inset 3px 0 0 rgb(56 189 248 / 0.7);
