@@ -314,7 +314,7 @@ pub const Assets = struct {
     }
 
     pub fn deinit(self: *Assets) void {
-        if (self.inotify_fd >= 0) _ = std.c.close(self.inotify_fd);
+        if (self.inotify_fd >= 0) _ = linux.close(self.inotify_fd);
         self.layout.release(self.allocator);
         self.traces.release(self.allocator);
         self.trace_item.release(self.allocator);
@@ -733,7 +733,7 @@ fn openInotify(allocator: std.mem.Allocator) !posix.fd_t {
     const init_result = linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
     if (linux.errno(init_result) != .SUCCESS) return error.InotifyInitFailed;
     const fd: posix.fd_t = @intCast(init_result);
-    errdefer _ = std.c.close(fd);
+    errdefer _ = linux.close(fd);
     const directory = try std.fmt.allocPrintSentinel(allocator, "{s}", .{build_options.asset_directory}, 0);
     defer allocator.free(directory);
     const mask = linux.IN.CLOSE_WRITE | linux.IN.MOVED_TO | linux.IN.CREATE | linux.IN.DELETE;

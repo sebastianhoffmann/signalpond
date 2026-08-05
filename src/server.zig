@@ -13,7 +13,7 @@ const status_partial = @import("status.zig");
 const templates = @import("templates.zig");
 const build_options = @import("build_options");
 
-const c = std.c;
+const linux = std.os.linux;
 const posix = std.posix;
 const index_html = build_options.index_html;
 const output_capacity = memory.response_bytes_per_client;
@@ -44,7 +44,7 @@ const HtmlRenderState = union(enum) {
 };
 
 const Connection = struct {
-    fd: c.fd_t = -1,
+    fd: posix.fd_t = -1,
     kind: ListenerKind = .ui,
     state: State = .reading_head,
     head_parser: std.http.HeadParser = .{},
@@ -111,8 +111,8 @@ pub const Server = struct {
     metrics_store: metric_storage.Store,
     assets: templates.Assets,
     poll_fds: []posix.pollfd,
-    ui_fd: c.fd_t,
-    otlp_fd: c.fd_t,
+    ui_fd: posix.fd_t,
+    otlp_fd: posix.fd_t,
     started: std.Io.Timestamp,
     counters: Counters = .{},
 
@@ -153,9 +153,9 @@ pub const Server = struct {
         errdefer assets.deinit();
 
         const ui_fd = try openListener(config.http);
-        errdefer _ = c.close(ui_fd);
+        errdefer closeFd(ui_fd);
         const otlp_fd = try openListener(config.otlp_http);
-        errdefer _ = c.close(otlp_fd);
+        errdefer closeFd(otlp_fd);
 
         return .{
             .allocator = allocator,
@@ -183,10 +183,10 @@ pub const Server = struct {
 
     pub fn deinit(self: *Server) void {
         for (self.connections) |conn| {
-            if (conn.active()) _ = c.close(conn.fd);
+            if (conn.active()) closeFd(conn.fd);
         }
-        _ = c.close(self.ui_fd);
-        _ = c.close(self.otlp_fd);
+        closeFd(self.ui_fd);
+        closeFd(self.otlp_fd);
         self.assets.deinit();
         self.logs_store.deinit();
         self.traces_store.deinit();
@@ -230,10 +230,11 @@ pub const Server = struct {
         };
     }
 
-    fn acceptReady(self: *Server, listener: c.fd_t, kind: ListenerKind) void {
+    fn acceptReady(self: *Server, listener: posix.fd_t, kind: ListenerKind) void {
         while (true) {
-            const fd = c.accept4(listener, null, null, c.SOCK.CLOEXEC | c.SOCK.NONBLOCK);
-            if (fd < 0) switch (posix.errno(fd)) {
+            const result = linux.accept4(listener, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK);
+            const fd: posix.fd_t = switch (linux.errno(result)) {
+                .SUCCESS => @intCast(result),
                 .INTR => continue,
                 .AGAIN => return,
                 else => return,
@@ -250,7 +251,7 @@ pub const Server = struct {
             } else {
                 self.counters.rejected_connections += 1;
                 sendBestEffort(fd, response503);
-                _ = c.close(fd);
+                closeFd(fd);
             }
         }
     }
@@ -271,13 +272,14 @@ pub const Server = struct {
             self.preparePlain(index, "431 Request Header Fields Too Large", "", false, .close);
             return;
         }
-        const rc = c.recv(conn.fd, buffer.ptr + conn.input_len, buffer.len - conn.input_len, 0);
-        if (rc == 0) return self.closeConnection(index);
-        if (rc < 0) return switch (posix.errno(rc)) {
-            .INTR, .AGAIN => {},
-            else => self.closeConnection(index),
+        const result = linux.recvfrom(conn.fd, buffer.ptr + conn.input_len, buffer.len - conn.input_len, 0, null, null);
+        const received = switch (linux.errno(result)) {
+            .SUCCESS => result,
+            .INTR, .AGAIN => return,
+            else => return self.closeConnection(index),
         };
-        conn.input_len += @intCast(rc);
+        if (received == 0) return self.closeConnection(index);
+        conn.input_len += received;
         conn.last_activity_ms = self.nowMs();
         self.scanHead(index);
     }
@@ -479,13 +481,14 @@ pub const Server = struct {
         const slot = conn.body_slot.?;
         const buffer = self.bodyBuffer(slot);
         const remaining = conn.body_expected - conn.body_len;
-        const rc = c.recv(conn.fd, buffer.ptr + conn.body_len, remaining, 0);
-        if (rc == 0) return self.closeConnection(index);
-        if (rc < 0) return switch (posix.errno(rc)) {
-            .INTR, .AGAIN => {},
-            else => self.closeConnection(index),
+        const result = linux.recvfrom(conn.fd, buffer.ptr + conn.body_len, remaining, 0, null, null);
+        const received = switch (linux.errno(result)) {
+            .SUCCESS => result,
+            .INTR, .AGAIN => return,
+            else => return self.closeConnection(index),
         };
-        conn.body_len += @intCast(rc);
+        if (received == 0) return self.closeConnection(index);
+        conn.body_len += received;
         conn.last_activity_ms = self.nowMs();
         if (conn.body_len == conn.body_expected) self.processOtlp(index);
     }
@@ -521,25 +524,27 @@ pub const Server = struct {
         const output = self.outputBuffer(index);
         if (conn.output_head_sent < conn.output_head_len) {
             const bytes = output[conn.output_head_sent..conn.output_head_len];
-            const sent = c.send(conn.fd, bytes.ptr, bytes.len, c.MSG.NOSIGNAL);
-            if (sent < 0) return switch (posix.errno(sent)) {
-                .INTR, .AGAIN => {},
-                else => self.closeConnection(index),
+            const result = linux.sendto(conn.fd, bytes.ptr, bytes.len, linux.MSG.NOSIGNAL, null, 0);
+            const sent = switch (linux.errno(result)) {
+                .SUCCESS => result,
+                .INTR, .AGAIN => return,
+                else => return self.closeConnection(index),
             };
             if (sent == 0) return self.closeConnection(index);
-            conn.output_head_sent += @intCast(sent);
+            conn.output_head_sent += sent;
             conn.last_activity_ms = self.nowMs();
             if (conn.output_head_sent < conn.output_head_len) return;
         }
         if (conn.output_body_sent < conn.output_body.len) {
             const bytes = conn.output_body[conn.output_body_sent..];
-            const sent = c.send(conn.fd, bytes.ptr, bytes.len, c.MSG.NOSIGNAL);
-            if (sent < 0) return switch (posix.errno(sent)) {
-                .INTR, .AGAIN => {},
-                else => self.closeConnection(index),
+            const result = linux.sendto(conn.fd, bytes.ptr, bytes.len, linux.MSG.NOSIGNAL, null, 0);
+            const sent = switch (linux.errno(result)) {
+                .SUCCESS => result,
+                .INTR, .AGAIN => return,
+                else => return self.closeConnection(index),
             };
             if (sent == 0) return self.closeConnection(index);
-            conn.output_body_sent += @intCast(sent);
+            conn.output_body_sent += sent;
             conn.last_activity_ms = self.nowMs();
             if (conn.output_body_sent < conn.output_body.len) return;
         }
@@ -934,7 +939,7 @@ pub const Server = struct {
         const conn = &self.connections[index];
         if (!conn.active()) return;
         self.releaseBodySlot(index);
-        _ = c.close(conn.fd);
+        closeFd(conn.fd);
         conn.* = .{};
         self.counters.active_connections -= 1;
     }
@@ -1263,20 +1268,28 @@ fn hexNibble(byte: u8) ?u8 {
     };
 }
 
-fn openListener(address: config_mod.Listener) !c.fd_t {
-    const fd = c.socket(c.AF.INET, c.SOCK.STREAM | c.SOCK.CLOEXEC | c.SOCK.NONBLOCK, 0);
-    if (fd < 0) return error.SocketCreateFailed;
-    errdefer _ = c.close(fd);
-    var one: c_int = 1;
-    if (c.setsockopt(fd, c.SOL.SOCKET, c.SO.REUSEADDR, &one, @sizeOf(c_int)) != 0) return error.SetSocketOptionFailed;
-    var socket_address: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, address.port), .addr = @bitCast(address.host) };
-    if (c.bind(fd, @ptrCast(&socket_address), @sizeOf(c.sockaddr.in)) != 0) return error.BindFailed;
-    if (c.listen(fd, 128) != 0) return error.ListenFailed;
+fn openListener(address: config_mod.Listener) !posix.fd_t {
+    const socket_result = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+    if (linux.errno(socket_result) != .SUCCESS) return error.SocketCreateFailed;
+    const fd: posix.fd_t = @intCast(socket_result);
+    errdefer closeFd(fd);
+    var one: i32 = 1;
+    const option_result = linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.REUSEADDR, @ptrCast(&one), @sizeOf(i32));
+    if (linux.errno(option_result) != .SUCCESS) return error.SetSocketOptionFailed;
+    var socket_address: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, address.port), .addr = @bitCast(address.host) };
+    const bind_result = linux.bind(fd, @ptrCast(&socket_address), @sizeOf(linux.sockaddr.in));
+    if (linux.errno(bind_result) != .SUCCESS) return error.BindFailed;
+    const listen_result = linux.listen(fd, 128);
+    if (linux.errno(listen_result) != .SUCCESS) return error.ListenFailed;
     return fd;
 }
 
-fn sendBestEffort(fd: c.fd_t, bytes: []const u8) void {
-    _ = c.send(fd, bytes.ptr, bytes.len, c.MSG.NOSIGNAL);
+fn sendBestEffort(fd: posix.fd_t, bytes: []const u8) void {
+    _ = linux.sendto(fd, bytes.ptr, bytes.len, linux.MSG.NOSIGNAL, null, 0);
+}
+
+fn closeFd(fd: posix.fd_t) void {
+    _ = linux.close(fd);
 }
 
 fn signalHandler(_: posix.SIG) callconv(.c) void {

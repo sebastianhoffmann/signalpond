@@ -31,7 +31,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
     });
     module.addOptions("build_options", options);
     module.addImport("otlp_dotnet_fixture", b.createModule(.{
