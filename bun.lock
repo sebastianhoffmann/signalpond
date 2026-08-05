@@ -2,7 +2,7 @@
   "lockfileVersion": 1,
   "workspaces": {
     "": {
-      "name": "monit-ui",
+      "name": "signalpond-ui",
       "devDependencies": {
         "@tailwindcss/cli": "^4.1.0",
         "tailwindcss": "^4.1.0",

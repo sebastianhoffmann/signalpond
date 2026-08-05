@@ -38,13 +38,13 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("testdata/otlp_dotnet.zig"),
     }));
 
-    const exe = b.addExecutable(.{ .name = "monit", .root_module = module });
+    const exe = b.addExecutable(.{ .name = "signalpond", .root_module = module });
     b.installArtifact(exe);
 
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
     run.addPassthruArgs();
-    b.step("run", "Run Monit").dependOn(&run.step);
+    b.step("run", "Run Signalpond").dependOn(&run.step);
 
     const tests = b.addTest(.{ .root_module = module });
     const run_tests = b.addRunArtifact(tests);

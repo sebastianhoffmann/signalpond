@@ -9,11 +9,11 @@ The UI supports two modes:
 
 | Mode | Behavior |
 | --- | --- |
-| `none` | Monit does not authenticate UI requests. |
-| `oidc` | Monit authenticates UI requests with OpenID Connect. |
+| `none` | Signalpond does not authenticate UI requests. |
+| `oidc` | Signalpond authenticates UI requests with OpenID Connect. |
 
 The default mode is `none`. In this mode, a deployment can keep the UI private
-or use a reverse proxy for authentication. Monit does not consume an identity
+or use a reverse proxy for authentication. Signalpond does not consume an identity
 header from the proxy.
 
 Select OIDC authentication with:
@@ -26,13 +26,13 @@ OIDC mode uses these environment variables:
 
 | Variable | Requirement | Purpose |
 | --- | --- | --- |
-| `PUBLIC_URL` | Required | Sets the external base URL of Monit. |
-| `OIDC_AUTHORITY` | Required | Sets the complete OIDC issuer URL used for discovery. |
-| `OIDC_CLIENT_ID` | Required | Identifies Monit to the OIDC provider. |
-| `OIDC_CLIENT_SECRET` | Optional | Sets the secret for a confidential client. |
+| `SIGNALPOND_PUBLIC_URL` | Required | Sets the external base URL of Signalpond. |
+| `SIGNALPOND_OIDC_AUTHORITY` | Required | Sets the complete OIDC issuer URL used for discovery. |
+| `SIGNALPOND_OIDC_CLIENT_ID` | Required | Identifies Signalpond to the OIDC provider. |
+| `SIGNALPOND_OIDC_CLIENT_SECRET` | Optional | Sets the secret for a confidential client. |
 
-`PUBLIC_URL` includes the scheme, host, optional port, and optional path
-prefix. Monit does not construct security-sensitive URLs from the HTTP `Host`
+`SIGNALPOND_PUBLIC_URL` includes the scheme, host, optional port, and optional path
+prefix. Signalpond does not construct security-sensitive URLs from the HTTP `Host`
 header or forwarded headers.
 
 The OIDC callback path is fixed:
@@ -44,28 +44,28 @@ The OIDC callback path is fixed:
 For example, this public URL:
 
 ```text
-https://monit.example.com
+https://signalpond.example.com
 ```
 
 produces this callback URL:
 
 ```text
-https://monit.example.com/auth/oidc/callback
+https://signalpond.example.com/auth/oidc/callback
 ```
 
 The callback URL must exactly match a redirect URI registered for the OIDC
 client.
 
 In OIDC mode, every UI request first requires a valid session cookie. This
-includes requests for static assets and live updates. Monit does not render or
+includes requests for static assets and live updates. Signalpond does not render or
 return UI content before authentication.
 
 If the request does not have a valid session and is not for the callback path,
-Monit generates the OIDC state and PKCE values. It then redirects the browser
+Signalpond generates the OIDC state and PKCE values. It then redirects the browser
 to the OIDC provider. A separate login route is not necessary.
 
 The callback route processes the response from the OIDC provider. After a
-successful code exchange and token validation, Monit creates the session and
+successful code exchange and token validation, Signalpond creates the session and
 redirects the browser to its original UI location.
 
 The implementation does not provide a logout route. Sessions expire
@@ -73,7 +73,7 @@ according to their configured lifetime. A logout route can be added later if
 the UI needs explicit local or provider logout.
 
 The reverse proxy terminates public TLS and forwards all UI requests,
-including the callback, to Monit.
+including the callback, to Signalpond.
 
 The implementation uses these fixed protocol choices:
 
@@ -84,26 +84,26 @@ The implementation uses these fixed protocol choices:
 - `/auth/oidc/callback` callback path
 
 A public-client registration uses PKCE without a client secret. A confidential
-client reads its secret from `OIDC_CLIENT_SECRET`. Monit does not accept the
-secret as a command-line value.
+client reads its secret from `SIGNALPOND_OIDC_CLIENT_SECRET`. Signalpond does
+not accept the secret as a command-line value.
 
 The initial authorization rule permits every identity that the OIDC provider
-allows to use the Monit client. A later version can add a required claim if a
+allows to use the Signalpond client. A later version can add a required claim if a
 deployment needs a narrower rule.
 
 The temporary flow cookie contains the OIDC state, PKCE verifier, nonce,
-original request target, and expiry. Monit encrypts and authenticates this
+original request target, and expiry. Signalpond encrypts and authenticates this
 cookie. The cookie expires after five minutes.
 
 The authenticated session is also an encrypted cookie. Its lifetime is the
-token response's `expires_in` value, capped at eight hours. Monit requires a
+token response's `expires_in` value, capped at eight hours. Signalpond requires a
 positive `expires_in` value. It does not inspect the access token to find an
-expiry. Monit generates a new cookie key at startup. A restart therefore
+expiry. Signalpond generates a new cookie key at startup. A restart therefore
 invalidates all sessions and unfinished authentication flows.
 
-Monit validates an ID token, including its `exp` claim, when the provider
+Signalpond validates an ID token, including its `exp` claim, when the provider
 returns that token during initial authentication or refresh. Requests with an
-existing Monit session validate only the expiry stored in the encrypted
+existing Signalpond session validate only the expiry stored in the encrypted
 session cookie. They do not validate the ID token again.
 
 Cookies keep UI authentication stateless. Authentication does not create a
@@ -124,14 +124,14 @@ Enable bearer authentication with:
 Bearer mode reads the token from this environment variable:
 
 ```text
-OTLP_AUTH_TOKEN
+SIGNALPOND_OTLP_AUTH_TOKEN
 ```
 
-Monit fails during startup if bearer mode is selected and the variable is
+Signalpond fails during startup if bearer mode is selected and the variable is
 absent or empty. This prevents a missing secret from silently disabling
 authentication.
 
-Monit does not accept the bearer token as a command-line value. It does not
+Signalpond does not accept the bearer token as a command-line value. It does not
 print the token in startup output or diagnostics.
 
 An OTLP client supplies the token in the standard HTTP header:
@@ -143,7 +143,7 @@ Authorization: Bearer <token>
 Most OTLP exporters can set this header through `OTEL_EXPORTER_OTLP_HEADERS` or
 through their programmatic header configuration.
 
-Monit returns `401 Unauthorized` when the header is absent, malformed, or has
+Signalpond returns `401 Unauthorized` when the header is absent, malformed, or has
 the wrong token. The response includes this header:
 
 ```http
@@ -154,7 +154,7 @@ Bearer authentication does not encrypt the token. Use it over loopback, or
 put the OTLP listener behind TLS when telemetry crosses a network.
 
 Mutual TLS and OAuth client-credential acquisition are not part of the initial
-plan. A TLS proxy can terminate mutual TLS without adding TLS code to Monit.
+plan. A TLS proxy can terminate mutual TLS without adding TLS code to Signalpond.
 The OTLP clients must still supply their client certificates.
 
 ## OIDC session renewal
@@ -163,7 +163,7 @@ OIDC session renewal uses these steps.
 
 ### Step 1: Reauthenticate background requests (implemented)
 
-Return `401 Unauthorized` from an unauthenticated partial request when Monit
+Return `401 Unauthorized` from an unauthenticated partial request when Signalpond
 does not have a usable refresh token. Do not redirect the partial request to
 the OIDC provider.
 
@@ -201,7 +201,7 @@ expires.
 
 ### Step 3: Refresh the session in the backend (implemented)
 
-When the local Monit session has expired and a usable refresh token is
+When the local Signalpond session has expired and a usable refresh token is
 present, refresh it through the provider's token endpoint before handling the
 requested UI route.
 

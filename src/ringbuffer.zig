@@ -34,7 +34,7 @@ pub const MirroredBuffer = struct {
         );
         errdefer posix.munmap(reservation);
 
-        const fd = try posix.memfd_create("monit-mirrored-buffer", 0);
+        const fd = try posix.memfd_create("signalpond-mirrored-buffer", 0);
         defer _ = linux.close(fd);
 
         if (posix.errno(linux.ftruncate(fd, backing_size)) != .SUCCESS)

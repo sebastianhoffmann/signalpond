@@ -28,7 +28,7 @@ function openOidcSignIn() {
   }
   oidcPopup = window.open(
     "/auth/oidc/reauthenticate",
-    "monit-oidc-reauthenticate",
+    "signalpond-oidc-reauthenticate",
     "popup,width=720,height=760",
   );
 }
@@ -44,13 +44,13 @@ function completeOidcSignIn() {
 }
 
 window.addEventListener("message", (event) => {
-  if (event.origin === window.location.origin && event.data === "monit:oidc-reauthenticated") {
+  if (event.origin === window.location.origin && event.data === "signalpond:oidc-reauthenticated") {
     completeOidcSignIn();
   }
 });
 
 if (typeof BroadcastChannel === "function") {
-  const oidcChannel = new BroadcastChannel("monit-oidc");
+  const oidcChannel = new BroadcastChannel("signalpond-oidc");
   oidcChannel.addEventListener("message", (event) => {
     if (event.data === "reauthenticated") completeOidcSignIn();
   });
@@ -529,8 +529,8 @@ async function pollLiveUpdates(target) {
     const html = await response.text();
     setLiveUpdateError(target, false);
     if (liveUpdatesPaused(target)) return;
-    const oldest = parseSequence(response.headers.get("X-Monit-Oldest-Sequence"));
-    const newest = parseSequence(response.headers.get("X-Monit-Newest-Sequence"));
+    const oldest = parseSequence(response.headers.get("X-Signalpond-Oldest-Sequence"));
+    const newest = parseSequence(response.headers.get("X-Signalpond-Newest-Sequence"));
     target.ignoreScroll = true;
     applyLiveUpdate(target.signal, target.list, html, oldest);
     window.requestAnimationFrame(() => {

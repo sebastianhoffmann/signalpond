@@ -2,11 +2,11 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Monit</title>
+<title>Signalpond</title>
 <style>
 body{margin:0;background:#0c111b;color:#dce6f2;font:16px system-ui,sans-serif}header,main{max-width:960px;margin:auto;padding:1.5rem}header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #263247}h1{margin:0;color:#72e0bd}nav{display:flex;gap:1rem}button{color:inherit;background:#172235;border:1px solid #34445e;border-radius:.4rem;padding:.5rem 1rem}.card{margin-top:2rem;padding:1.5rem;background:#121b2a;border:1px solid #263247;border-radius:.7rem}code{color:#72e0bd}
 </style>
-<header><h1>Monit</h1><nav><button>Logs</button><button>Traces</button><button>Metrics</button></nav></header>
+<header><h1>Signalpond</h1><nav><button>Logs</button><button>Traces</button><button>Metrics</button></nav></header>
 <main><div class="card"><h2>Runtime ready</h2><p>The fixed-memory telemetry dashboard skeleton is running.</p><p>Status: <code id="status">connecting…</code></p></div></main>
 <script>fetch('/api/v1/status').then(r=>r.json()).then(s=>document.querySelector('#status').textContent=`healthy · ${s.memory.capacity_bytes} bytes reserved`).catch(()=>document.querySelector('#status').textContent='unavailable')</script>
 </html>

@@ -1,23 +1,23 @@
-# Monit
+# Signalpond
 
 ## Purpose
 
-Monit is a live diagnostic server for OpenTelemetry data. It receives logs,
+Signalpond is a live diagnostic server for OpenTelemetry data. It receives logs,
 traces, and metrics through the OpenTelemetry Protocol (OTLP). It keeps recent
 data in bounded stores and shows the data in a browser.
 
-Use Monit to inspect an application while you develop or test it. You can also
-use Monit in a production environment if its protocol support and retention
+Use Signalpond to inspect an application while you develop or test it. You can also
+use Signalpond in a production environment if its protocol support and retention
 model satisfy your requirements.
 
-Monit uses fixed limits for telemetry storage, request bodies, HTTP clients,
+Signalpond uses fixed limits for telemetry storage, request bodies, HTTP clients,
 and response buffers. It allocates these resources at startup. The telemetry
-stores do not grow after startup. When a store is full, Monit removes old data
+stores do not grow after startup. When a store is full, Signalpond removes old data
 to make space for new data.
 
 ## Requirements
 
-Monit requires Linux. It uses Linux memory files and file change notifications.
+Signalpond requires Linux. It uses Linux memory files and file change notifications.
 
 Use the Zig snapshot that `build.zig.zon` specifies. You can also use a
 compatible later development snapshot of Zig 0.17.
@@ -32,7 +32,7 @@ Run the tests:
 zig build test
 ```
 
-Start Monit:
+Start Signalpond:
 
 ```sh
 zig build run -- --storage-memory 256MiB --otlp-http 0.0.0.0:4318 --http 127.0.0.1:18888
@@ -49,13 +49,13 @@ Send OTLP/HTTP protobuf requests to these endpoints:
 | Traces | `/v1/traces` |
 | Metrics | `/v1/metrics` |
 
-Monit accepts request bodies without compression. It also accepts gzip
-compression. Monit does not accept chunked transfer encoding.
+Signalpond accepts request bodies without compression. It also accepts gzip
+compression. Signalpond does not accept chunked transfer encoding.
 
 The maximum request body size is 4 MiB by default. Use `--max-request` to
 change this limit.
 
-UI authentication is disabled by default. Monit can authenticate the UI with
+UI authentication is disabled by default. Signalpond can authenticate the UI with
 OpenID Connect. See [`AUTHENTICATION.md`](AUTHENTICATION.md) for configuration
 and behavior.
 
@@ -68,7 +68,7 @@ zig build run -- --help
 ## Memory limits
 
 `--storage-memory` sets the total telemetry storage budget. The default budget
-is 256 MiB. Monit divides this budget as follows:
+is 256 MiB. Signalpond divides this budget as follows:
 
 | Store | Share | Default size |
 | --- | ---: | ---: |
@@ -88,12 +88,12 @@ of these options:
 The total storage budget must be at least 512 KiB. Each separate store budget
 must be at least 64 KiB.
 
-Monit also reserves memory for active requests, HTTP connections, response
+Signalpond also reserves memory for active requests, HTTP connections, response
 buffers, descriptors, and indexes. It calculates this memory from the request
 and client limits. This operational memory is in addition to the telemetry
 storage budget.
 
-Monit does not allocate application heap memory while it handles requests. It
+Signalpond does not allocate application heap memory while it handles requests. It
 streams HTML responses in bounded chunks. It does not collect a complete page
 in memory.
 
@@ -104,7 +104,7 @@ use a fixed series table and a fixed point ring. A metric series stores its
 resource, scope, name, description, and unit one time. Its points refer to this
 series information.
 
-Monit stores only recent telemetry data. It is a diagnostic view, not a
+Signalpond stores only recent telemetry data. It is a diagnostic view, not a
 permanent telemetry archive.
 
 ## User interface development

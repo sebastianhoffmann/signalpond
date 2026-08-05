@@ -110,13 +110,13 @@ pub const Config = struct {
 
     pub fn loadEnvironment(self: *Config, environ: *const std.process.Environ.Map) !void {
         if (self.ui_auth != .oidc) return;
-        self.public_url = environ.get("PUBLIC_URL") orelse return error.MissingPublicUrl;
-        self.oidc_authority = environ.get("OIDC_AUTHORITY") orelse return error.MissingOidcAuthority;
-        self.oidc_client_id = environ.get("OIDC_CLIENT_ID") orelse return error.MissingOidcClientId;
+        self.public_url = environ.get("SIGNALPOND_PUBLIC_URL") orelse return error.MissingPublicUrl;
+        self.oidc_authority = environ.get("SIGNALPOND_OIDC_AUTHORITY") orelse return error.MissingOidcAuthority;
+        self.oidc_client_id = environ.get("SIGNALPOND_OIDC_CLIENT_ID") orelse return error.MissingOidcClientId;
         if (self.public_url.?.len == 0) return error.MissingPublicUrl;
         if (self.oidc_authority.?.len == 0) return error.MissingOidcAuthority;
         if (self.oidc_client_id.?.len == 0) return error.MissingOidcClientId;
-        const secret = environ.get("OIDC_CLIENT_SECRET");
+        const secret = environ.get("SIGNALPOND_OIDC_CLIENT_SECRET");
         self.oidc_client_secret = if (secret != null and secret.?.len != 0) secret else null;
     }
 
@@ -172,7 +172,7 @@ test "byte sizes and listeners" {
 }
 
 test "storage memory is split while operational memory is added" {
-    const args = [_][]const u8{ "monit", "--storage-memory", "160MiB", "--max-request", "1MiB" };
+    const args = [_][]const u8{ "signalpond", "--storage-memory", "160MiB", "--max-request", "1MiB" };
     const config = try Config.parse(&args);
     try std.testing.expectEqual(@as(usize, 60 * 1024 * 1024), config.logs_memory_bytes);
     try std.testing.expectEqual(@as(usize, 80 * 1024 * 1024), config.traces_memory_bytes);
@@ -183,29 +183,29 @@ test "storage memory is split while operational memory is added" {
 }
 
 test "signal storage may be configured explicitly" {
-    const args = [_][]const u8{ "monit", "--logs-memory", "48MiB", "--traces-memory", "96MiB", "--metrics-memory", "16MiB" };
+    const args = [_][]const u8{ "signalpond", "--logs-memory", "48MiB", "--traces-memory", "96MiB", "--metrics-memory", "16MiB" };
     const config = try Config.parse(&args);
     try std.testing.expectEqual(@as(usize, 160 * 1024 * 1024), config.storage_memory_bytes);
 }
 
 test "aggregate and per-signal storage settings do not mix" {
-    const args = [_][]const u8{ "monit", "--storage-memory", "64MiB", "--logs-memory", "16MiB", "--traces-memory", "32MiB", "--metrics-memory", "16MiB" };
+    const args = [_][]const u8{ "signalpond", "--storage-memory", "64MiB", "--logs-memory", "16MiB", "--traces-memory", "32MiB", "--metrics-memory", "16MiB" };
     try std.testing.expectError(error.ConflictingStorageSettings, Config.parse(&args));
 }
 
 test "legacy memory alias configures storage" {
-    const args = [_][]const u8{ "monit", "--memory", "128MiB" };
+    const args = [_][]const u8{ "signalpond", "--memory", "128MiB" };
     const config = try Config.parse(&args);
     try std.testing.expectEqual(@as(usize, 128 * 1024 * 1024), config.storage_memory_bytes);
 }
 
 test "partial per-signal storage configuration is rejected" {
-    const args = [_][]const u8{ "monit", "--logs-memory", "16MiB" };
+    const args = [_][]const u8{ "signalpond", "--logs-memory", "16MiB" };
     try std.testing.expectError(error.IncompleteSignalStorageSettings, Config.parse(&args));
 }
 
 test "512 KiB storage initializes a usable default split" {
-    const args = [_][]const u8{ "monit", "--storage-memory", "512KiB" };
+    const args = [_][]const u8{ "signalpond", "--storage-memory", "512KiB" };
     const config = try Config.parse(&args);
     try std.testing.expectEqual(@as(usize, 192 * 1024), config.logs_memory_bytes);
     try std.testing.expectEqual(@as(usize, 256 * 1024), config.traces_memory_bytes);
@@ -226,25 +226,25 @@ test "512 KiB storage initializes a usable default split" {
 }
 
 test "storage below 512 KiB is rejected" {
-    const args = [_][]const u8{ "monit", "--storage-memory", "511KiB" };
+    const args = [_][]const u8{ "signalpond", "--storage-memory", "511KiB" };
     try std.testing.expectError(error.StorageBudgetTooSmall, Config.parse(&args));
 }
 
 test "each explicit signal store has a practical minimum" {
-    const args = [_][]const u8{ "monit", "--logs-memory", "385KiB", "--traces-memory", "64KiB", "--metrics-memory", "63KiB" };
+    const args = [_][]const u8{ "signalpond", "--logs-memory", "385KiB", "--traces-memory", "64KiB", "--metrics-memory", "63KiB" };
     try std.testing.expectError(error.SignalStorageBudgetTooSmall, Config.parse(&args));
 }
 
 test "OIDC requires its startup configuration" {
-    const args = [_][]const u8{ "monit", "--ui-auth", "oidc" };
+    const args = [_][]const u8{ "signalpond", "--ui-auth", "oidc" };
     var config = try Config.parse(&args);
     var environ = std.process.Environ.Map.init(std.testing.allocator);
     defer environ.deinit();
     try std.testing.expectError(error.MissingPublicUrl, config.loadEnvironment(&environ));
-    try environ.put("PUBLIC_URL", "https://monit.example");
-    try environ.put("OIDC_AUTHORITY", "https://id.example");
-    try environ.put("OIDC_CLIENT_ID", "monit");
-    try environ.put("OIDC_CLIENT_SECRET", "secret");
+    try environ.put("SIGNALPOND_PUBLIC_URL", "https://signalpond.example");
+    try environ.put("SIGNALPOND_OIDC_AUTHORITY", "https://id.example");
+    try environ.put("SIGNALPOND_OIDC_CLIENT_ID", "signalpond");
+    try environ.put("SIGNALPOND_OIDC_CLIENT_SECRET", "secret");
     try config.loadEnvironment(&environ);
     try std.testing.expectEqual(UiAuth.oidc, config.ui_auth);
     try std.testing.expectEqualStrings("secret", config.oidc_client_secret.?);

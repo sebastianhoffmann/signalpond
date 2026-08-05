@@ -6,7 +6,7 @@ html:has(dialog[open]) {
   overflow: hidden;
 }
 
-@keyframes monit-live-added {
+@keyframes signalpond-live-added {
   0%, 10% {
     box-shadow: inset 3px 0 0 rgb(56 189 248 / 0.7);
   }
@@ -15,7 +15,7 @@ html:has(dialog[open]) {
   }
 }
 
-@keyframes monit-live-updated {
+@keyframes signalpond-live-updated {
   0%, 10% {
     box-shadow: inset 3px 0 0 rgb(251 191 36 / 0.65);
   }
@@ -26,12 +26,12 @@ html:has(dialog[open]) {
 
 .live-added:not(tr),
 .live-added > td:first-child {
-  animation: monit-live-added 1.6s ease-out;
+  animation: signalpond-live-added 1.6s ease-out;
 }
 
 .live-updated:not(tr),
 .live-updated > td:first-child {
-  animation: monit-live-updated 1.2s ease-out;
+  animation: signalpond-live-updated 1.2s ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {

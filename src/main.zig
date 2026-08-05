@@ -18,13 +18,13 @@ pub fn main(init: std.process.Init) !void {
             return;
         },
         else => {
-            std.debug.print("monit: invalid configuration: {t}\n", .{err});
+            std.debug.print("signalpond: invalid configuration: {t}\n", .{err});
             printUsage(init.io);
             return err;
         },
     };
     config.loadEnvironment(init.environ_map) catch |err| {
-        std.debug.print("monit: invalid configuration: {t}\n", .{err});
+        std.debug.print("signalpond: invalid configuration: {t}\n", .{err});
         printUsage(init.io);
         return err;
     };
@@ -44,7 +44,7 @@ pub fn main(init: std.process.Init) !void {
     var stderr_file: std.Io.File.Writer = .init(.stderr(), init.io, &stderr_buffer);
     const stderr = &stderr_file.interface;
     try stderr.print(
-        "Monit 0.1.0-dev\nfixed heap: {d} bytes at 0x{x}\nstorage:    {d} bytes (logs {d}, traces {d}, metrics {d})\nresources:  {d} bytes (2 MiB attributes)\nscopes:     {d} bytes (1 MiB data)\noperational:{d} bytes\notlp/http: {d}.{d}.{d}.{d}:{d}\nui/http:   {d}.{d}.{d}.{d}:{d}\nconnection slots: {d}; ingestion slots: {d}\n",
+        "Signalpond 0.1.0-dev\nfixed heap: {d} bytes at 0x{x}\nstorage:    {d} bytes (logs {d}, traces {d}, metrics {d})\nresources:  {d} bytes (2 MiB attributes)\nscopes:     {d} bytes (1 MiB data)\noperational:{d} bytes\notlp/http: {d}.{d}.{d}.{d}:{d}\nui/http:   {d}.{d}.{d}.{d}:{d}\nconnection slots: {d}; ingestion slots: {d}\n",
         .{ heap.len, @intFromPtr(heap.ptr), layout.storage.capacity, config.logs_memory_bytes, config.traces_memory_bytes, config.metrics_memory_bytes, layout.resources.capacity, layout.scopes.capacity, layout.operationalCapacity(), config.otlp_http.host[0], config.otlp_http.host[1], config.otlp_http.host[2], config.otlp_http.host[3], config.otlp_http.port, config.http.host[0], config.http.host[1], config.http.host[2], config.http.host[3], config.http.port, config.max_clients, layout.ingestion_slots },
     );
     try stderr.flush();
@@ -57,7 +57,7 @@ fn printUsage(io: std.Io) void {
     var file_writer: std.Io.File.Writer = .init(.stderr(), io, &buffer);
     const writer = &file_writer.interface;
     writer.writeAll(
-        "usage: monit [options]\n\n" ++
+        "usage: signalpond [options]\n\n" ++
             "  --storage-memory SIZE telemetry storage (default 256MiB; minimum 512KiB)\n" ++
             "  --logs-memory SIZE    explicit log storage; minimum 64KiB; requires all signal sizes\n" ++
             "  --traces-memory SIZE  explicit trace storage; minimum 64KiB; requires all signal sizes\n" ++
@@ -71,10 +71,10 @@ fn printUsage(io: std.Io) void {
             "  --ui-auth MODE        UI authentication: none or oidc (default none)\n" ++
             "  -h, --help            show this help\n\n" ++
             "OIDC environment:\n" ++
-            "  PUBLIC_URL            external UI URL\n" ++
-            "  OIDC_AUTHORITY         OIDC issuer URL used for discovery\n" ++
-            "  OIDC_CLIENT_ID         OIDC client identifier\n" ++
-            "  OIDC_CLIENT_SECRET     optional confidential-client secret\n",
+            "  SIGNALPOND_PUBLIC_URL         external UI URL\n" ++
+            "  SIGNALPOND_OIDC_AUTHORITY      OIDC issuer URL used for discovery\n" ++
+            "  SIGNALPOND_OIDC_CLIENT_ID      OIDC client identifier\n" ++
+            "  SIGNALPOND_OIDC_CLIENT_SECRET  optional confidential-client secret\n",
     ) catch return;
     writer.flush() catch {};
 }

@@ -143,7 +143,7 @@ fn renderLayout(parts: []const templates.LayoutPart, state: *RenderState, output
     while (state.layout_part < parts.len) {
         switch (parts[state.layout_part]) {
             .blob => |blob| if (!html.copyBytes(blob, &state.source_index, output, length)) return false,
-            .title => if (!html.copyEscaped("Monit logs", &state.source_index, output, length)) return false,
+            .title => if (!html.copyEscaped("Signalpond logs", &state.source_index, output, length)) return false,
             .main => {
                 state.layout_part += 1;
                 state.source_index = 0;
@@ -451,7 +451,7 @@ test "log page streams and escapes its body" {
         if (result.done) break;
     }
     const rendered = complete[0..complete_len];
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "<title>Monit logs</title>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<title>Signalpond logs</title>") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "&lt;&amp;&gt;") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, ">api<") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "data-resource-open") != null);

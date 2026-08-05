@@ -659,7 +659,7 @@ pub fn writeChunkedResponseHead(writer: *std.Io.Writer, status: []const u8, cont
 
 pub fn writeChunkedSequenceResponseHead(writer: *std.Io.Writer, keep_alive: bool, oldest_sequence: u64, newest_sequence: u64) !void {
     try writer.print(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: {s}\r\nCache-Control: no-store\r\nX-Monit-Oldest-Sequence: {d}\r\nX-Monit-Newest-Sequence: {d}\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: {s}\r\nCache-Control: no-store\r\nX-Signalpond-Oldest-Sequence: {d}\r\nX-Signalpond-Newest-Sequence: {d}\r\n\r\n",
         .{ if (keep_alive) "keep-alive" else "close", oldest_sequence, newest_sequence },
     );
 }
@@ -739,7 +739,7 @@ test "extra response headers preserve an inline response body" {
 }
 
 test "status reports each store's independent capacity limits" {
-    const args = [_][]const u8{ "monit", "--storage-memory", "512KiB" };
+    const args = [_][]const u8{ "signalpond", "--storage-memory", "512KiB" };
     const config = try config_mod.Config.parse(&args);
     const layout = try config.memoryLayout();
     const heap = try std.testing.allocator.alloc(u8, layout.total);

@@ -7,9 +7,9 @@ const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const callback_path = "/auth/oidc/callback";
 const reauthenticate_path = "/auth/oidc/reauthenticate";
-const flow_cookie_name = "monit_oidc_flow";
-const session_cookie_name = "monit_session";
-const refresh_cookie_name = "monit_oidc_refresh";
+const flow_cookie_name = "signalpond_oidc_flow";
+const session_cookie_name = "signalpond_session";
+const refresh_cookie_name = "signalpond_oidc_refresh";
 const flow_lifetime_seconds: i64 = 5 * 60;
 const session_lifetime_seconds: i64 = 8 * 60 * 60;
 const max_http_response_bytes = 64 * 1024;
@@ -181,7 +181,7 @@ fn prepareUnauthorized(output: []u8, extra_headers: []const u8) PreparedResponse
 }
 
 fn prepareReauthenticated(output: []u8, extra_headers: []const u8) PreparedResponse {
-    const body = "<!doctype html><meta charset=utf-8><title>Signed in</title><script>if(window.opener)window.opener.postMessage('monit:oidc-reauthenticated',window.location.origin);if(typeof BroadcastChannel==='function'){const c=new BroadcastChannel('monit-oidc');c.postMessage('reauthenticated');c.close()}window.close()</script>Signed in. You can close this window.\n";
+    const body = "<!doctype html><meta charset=utf-8><title>Signed in</title><script>if(window.opener)window.opener.postMessage('signalpond:oidc-reauthenticated',window.location.origin);if(typeof BroadcastChannel==='function'){const c=new BroadcastChannel('signalpond-oidc');c.postMessage('reauthenticated');c.close()}window.close()</script>Signed in. You can close this window.\n";
     var writer: std.Io.Writer = .fixed(output);
     writer.print("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'\r\nReferrer-Policy: no-referrer\r\n{s}Content-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{s}", .{ extra_headers, body.len, body }) catch return .{ .head_len = 0, .total_len = 0 };
     const head_len = std.mem.indexOf(u8, writer.buffered(), "\r\n\r\n").? + 4;
@@ -926,8 +926,8 @@ test "partial requests isolate reauthentication" {
     active.secure_cookies = false;
     active.cookie_key = @splat(3);
     try active.authorization_endpoint.set("https://identity.example/authorize");
-    try active.client_id.set("monit");
-    try active.callback_url.set("https://monit.example/auth/oidc/callback");
+    try active.client_id.set("signalpond");
+    try active.callback_url.set("https://signalpond.example/auth/oidc/callback");
     try active.callback_cookie_path.set(callback_path);
     try active.cookie_path.set("/");
     state = .{ .oidc = active };
@@ -964,8 +964,8 @@ test "partial requests isolate reauthentication" {
         .respond => |response| response,
         .allow => return error.TestExpectedEqual,
     };
-    try std.testing.expect(std.mem.indexOf(u8, output[0..expired_response.total_len], "Set-Cookie: monit_session=;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output[0..expired_response.total_len], "Set-Cookie: monit_oidc_refresh=;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output[0..expired_response.total_len], "Set-Cookie: signalpond_session=;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output[0..expired_response.total_len], "Set-Cookie: signalpond_oidc_refresh=;") != null);
 
     std.mem.writeInt(u64, session_plain[1..9], @bitCast(nowSeconds(&state.oidc) + 60), .big);
     const cookie = try seal(&state.oidc, session_cookie_name, &session_plain, &encoded);
@@ -976,7 +976,7 @@ test "partial requests isolate reauthentication" {
         .allow => return error.TestExpectedEqual,
     };
     try std.testing.expect(std.mem.startsWith(u8, output[0..completed_response.total_len], "HTTP/1.1 200 OK\r\n"));
-    try std.testing.expect(std.mem.indexOf(u8, output[0..completed_response.total_len], "monit:oidc-reauthenticated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output[0..completed_response.total_len], "signalpond:oidc-reauthenticated") != null);
 }
 
 test "refresh token rejection recognizes invalid_grant only" {
@@ -996,7 +996,7 @@ test "ES256 ID tokens validate issuer audience expiry and nonce" {
     active.io = std.testing.io;
     active.scratch = &scratch;
     try active.authority.set("https://identity.example");
-    try active.client_id.set("monit");
+    try active.client_id.set("signalpond");
     active.key_count = 1;
     active.keys[0].kid_len = 4;
     @memcpy(active.keys[0].kid[0..4], "test");
@@ -1006,7 +1006,7 @@ test "ES256 ID tokens validate issuer audience expiry and nonce" {
     const nonce = "expected-nonce";
     var payload_buffer: [512]u8 = undefined;
     const expiry = nowSeconds(&active) + 300;
-    const payload = try std.fmt.bufPrint(&payload_buffer, "{{\"iss\":\"https://identity.example\",\"aud\":\"monit\",\"sub\":\"user\",\"iat\":{d},\"exp\":{d},\"nonce\":\"{s}\"}}", .{ nowSeconds(&active), expiry, nonce });
+    const payload = try std.fmt.bufPrint(&payload_buffer, "{{\"iss\":\"https://identity.example\",\"aud\":\"signalpond\",\"sub\":\"user\",\"iat\":{d},\"exp\":{d},\"nonce\":\"{s}\"}}", .{ nowSeconds(&active), expiry, nonce });
 
     var encoded_header: [base64url.Encoder.calcSize(header.len)]u8 = undefined;
     _ = base64url.Encoder.encode(&encoded_header, header);

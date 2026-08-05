@@ -95,11 +95,11 @@ test "registry deduplicates semantic scope identity" {
     const memory = try std.testing.allocator.alloc(u8, scopes.memoryCapacity());
     defer std.testing.allocator.free(memory);
     var registry = try scopes.Registry.init(memory);
-    const scope = "\x0a\x0bmonit-smoke\x12\x05" ++ "1.2.3";
+    const scope = "\x0a\x10signalpond-smoke\x12\x05" ++ "1.2.3";
     const first = try registry.resolve(scope, "https://opentelemetry.io/schemas/1.40.0");
     const second = try registry.resolve(scope, "https://opentelemetry.io/schemas/1.40.0");
     try std.testing.expectEqual(first, second);
-    try std.testing.expectEqualStrings("monit-smoke", registry.get(first).name);
+    try std.testing.expectEqualStrings("signalpond-smoke", registry.get(first).name);
     try std.testing.expectEqualStrings("1.2.3", registry.get(first).version);
     try std.testing.expectEqual(@as(usize, 1024 * 1024), registry.data.len);
 }

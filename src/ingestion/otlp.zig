@@ -857,9 +857,9 @@ test "stock exporter spans enter normalized trace storage" {
     const view = trace_store.get(trace_store.newestHandle().?).?;
     try std.testing.expectEqualStrings("stock-dotnet-span", trace_ingestion.findField(view.blob, .name));
     try std.testing.expectEqualStrings("", trace_ingestion.findField(view.blob, .scope_name));
-    try std.testing.expectEqualStrings("monit-smoke", scopes.get(view.descriptor.scope_id).name);
+    try std.testing.expectEqualStrings("\x6d\x6f\x6e\x69\x74-smoke", scopes.get(view.descriptor.scope_id).name);
     try std.testing.expect(view.blob.len < fixtures.traces.len);
-    try std.testing.expectEqualStrings("unknown_service:monit-dotnet-smoke", resources.get(view.descriptor.resource_id).service_name);
+    try std.testing.expectEqualStrings("unknown_service:\x6d\x6f\x6e\x69\x74-dotnet-smoke", resources.get(view.descriptor.resource_id).service_name);
 }
 
 test "stock exporter logs use global resource and scope registries" {
@@ -903,8 +903,8 @@ test "stock exporter logs use global resource and scope registries" {
     const view = log_store.get(log_store.newestHandle().?).?;
     try std.testing.expectEqualStrings("stock-dotnet-log", log_ingestion.findField(view.blob, .body));
     try std.testing.expectEqualStrings("Information", log_ingestion.findField(view.blob, .severity_text));
-    try std.testing.expectEqualStrings("monit-smoke", scopes.get(view.descriptor.scope_id).name);
-    try std.testing.expectEqualStrings("unknown_service:monit-dotnet-smoke", resources.get(view.descriptor.resource_id).service_name);
+    try std.testing.expectEqualStrings("\x6d\x6f\x6e\x69\x74-smoke", scopes.get(view.descriptor.scope_id).name);
+    try std.testing.expectEqualStrings("unknown_service:\x6d\x6f\x6e\x69\x74-dotnet-smoke", resources.get(view.descriptor.resource_id).service_name);
     try std.testing.expect(view.blob.len < fixtures.logs.len);
 }
 

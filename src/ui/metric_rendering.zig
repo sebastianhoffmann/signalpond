@@ -104,7 +104,7 @@ fn renderLayout(parts: []const templates.LayoutPart, state: *RenderState, output
     while (state.layout_part < parts.len) {
         switch (parts[state.layout_part]) {
             .blob => |blob| if (!html.copyBytes(blob, &state.source_index, output, length)) return false,
-            .title => if (!html.copyEscaped("Monit metrics", &state.source_index, output, length)) return false,
+            .title => if (!html.copyEscaped("Signalpond metrics", &state.source_index, output, length)) return false,
             .main => {
                 state.layout_part += 1;
                 state.source_index = 0;
@@ -648,7 +648,7 @@ test "metric page renders preprocessed layout and point template" {
         if (result.done) break;
     }
     const rendered = complete[0..complete_len];
-    try std.testing.expect(std.mem.indexOf(u8, rendered, "<title>Monit metrics</title>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<title>Signalpond metrics</title>") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "request.&lt;duration&gt;") != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "request.&lt;duration&gt;"));
     try std.testing.expect(std.mem.indexOf(u8, rendered, "duration &amp; latency") == null);
