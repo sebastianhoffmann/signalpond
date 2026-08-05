@@ -1124,6 +1124,7 @@ test "trace detail streams every retained span for one trace" {
     try std.testing.expect(std.mem.indexOf(u8, detail, "bad &lt;thing&gt;") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "line 1\nline &lt;2&gt;") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "2 attributes dropped") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail, "data-trace-related-logs") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "Resource protobuf") == null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "telemetry.sdk.name") == null);
     try std.testing.expect(std.mem.indexOf(u8, detail, "opentelemetry") == null);

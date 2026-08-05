@@ -31,6 +31,7 @@ const HtmlRenderState = union(enum) {
     logs: log_storage.RenderState,
     log_updates: log_storage.UpdateRenderState,
     log_detail: log_storage.DetailRenderState,
+    trace_logs: log_storage.TraceRenderState,
     traces: trace_storage.RenderState,
     trace_updates: trace_storage.UpdateRenderState,
     trace_detail: trace_storage.DetailRenderState,
@@ -338,6 +339,9 @@ pub const Server = struct {
         } else if (parseAfterTarget(head.target, "/partials/metrics")) |after_sequence| {
             self.discardInput(index, head_len, 0);
             if (send_body) self.prepareUpdates(index, .metrics, after_sequence, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
+        } else if (parseTraceLogsTarget(head.target)) |trace_id| {
+            self.discardInput(index, head_len, 0);
+            if (send_body) self.prepareTraceLogs(index, trace_id, head.keep_alive) else self.prepareResponse(index, "200 OK", "text/html; charset=utf-8", &.{}, false, head.keep_alive, if (head.keep_alive) .keep_alive else .close);
         } else if (parseLogDetailTarget(head.target)) |sequence| {
             self.discardInput(index, head_len, 0);
             const state = log_storage.beginDetail(&self.logs_store, sequence) orelse {
@@ -687,6 +691,17 @@ pub const Server = struct {
         self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
     }
 
+    fn prepareTraceLogs(self: *Server, index: usize, trace_id: [16]u8, keep_alive: bool) void {
+        const output = self.outputBuffer(index);
+        var writer: std.Io.Writer = .fixed(output);
+        writeChunkedResponseHead(&writer, "200 OK", "text/html; charset=utf-8", keep_alive) catch return self.closeConnection(index);
+        const conn = &self.connections[index];
+        conn.html_render_state = .{ .trace_logs = log_storage.beginTraceLogs(&self.logs_store, trace_id) };
+        conn.html_finished = false;
+        conn.asset_generation = self.assets.generation;
+        self.prepareRaw(index, writer.buffered(), &.{}, .html_next);
+    }
+
     fn prepareResourceDetail(self: *Server, index: usize, resource_id: u8, keep_alive: bool) void {
         const output = self.outputBuffer(index);
         var writer: std.Io.Writer = .fixed(output);
@@ -752,6 +767,14 @@ pub const Server = struct {
             .log_detail => {
                 const result = log_storage.renderDetail(&self.logs_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.log_detail, output[payload_offset .. output.len - 2]) catch |err| {
                     std.debug.print("log detail template rendering failed: {t}\n", .{err});
+                    return self.closeConnection(index);
+                };
+                length = result.length;
+                done = result.done;
+            },
+            .trace_logs => {
+                const result = log_storage.renderTraceLogs(&self.logs_store, &self.resources, &self.scopes, &self.assets, &conn.html_render_state.trace_logs, output[payload_offset .. output.len - 2]) catch |err| {
+                    std.debug.print("trace log rendering failed: {t}\n", .{err});
                     return self.closeConnection(index);
                 };
                 length = result.length;
@@ -1169,6 +1192,19 @@ fn parseTraceDetailTarget(target: []const u8) ?[16]u8 {
     return trace_id;
 }
 
+fn parseTraceLogsTarget(target: []const u8) ?[16]u8 {
+    const prefix = "/partials/traces/";
+    const suffix = "/logs";
+    if (!std.mem.startsWith(u8, target, prefix) or !std.mem.endsWith(u8, target, suffix) or target.len != prefix.len + 32 + suffix.len) return null;
+    var trace_id: [16]u8 = undefined;
+    for (&trace_id, 0..) |*byte, index| {
+        const high = hexNibble(target[prefix.len + index * 2]) orelse return null;
+        const low = hexNibble(target[prefix.len + index * 2 + 1]) orelse return null;
+        byte.* = high << 4 | low;
+    }
+    return trace_id;
+}
+
 fn parseAfterTarget(target: []const u8, path: []const u8) ?u64 {
     if (!std.mem.startsWith(u8, target, path) or target.len <= path.len) return null;
     const query = target[path.len..];
@@ -1261,6 +1297,15 @@ test "trace detail target requires one hexadecimal trace id" {
     try std.testing.expectEqual(@as(u8, 0x89), parsed[15]);
     try std.testing.expect(parseTraceDetailTarget("/partials/traces/not-a-trace") == null);
     try std.testing.expect(parseTraceDetailTarget("/partials/traces/0123456789abcdefABCDEF0123456789/more") == null);
+}
+
+test "trace log target requires one hexadecimal trace id and logs suffix" {
+    const parsed = parseTraceLogsTarget("/partials/traces/0123456789abcdefABCDEF0123456789/logs").?;
+    try std.testing.expectEqual(@as(u8, 0x01), parsed[0]);
+    try std.testing.expectEqual(@as(u8, 0x89), parsed[15]);
+    try std.testing.expect(parseTraceLogsTarget("/partials/traces/0123456789abcdefABCDEF0123456789") == null);
+    try std.testing.expect(parseTraceLogsTarget("/partials/traces/not-a-trace/logs") == null);
+    try std.testing.expect(parseTraceLogsTarget("/partials/traces/0123456789abcdefABCDEF0123456789/logs/more") == null);
 }
 
 test "resource detail target requires a nonzero byte id" {

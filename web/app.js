@@ -159,6 +159,14 @@ function formatTimestamps(root = document) {
 }
 
 function decorateTelemetry(root = document) {
+  for (const link of root.querySelectorAll("[data-correlation-trace]")) {
+    if (!/^0+$/.test(link.dataset.traceId ?? "")) continue;
+    link.removeAttribute("data-trace-open");
+    link.setAttribute("aria-disabled", "true");
+    if (link instanceof HTMLButtonElement) link.disabled = true;
+    link.classList.remove("text-sky-300", "hover:text-sky-200", "hover:underline");
+    link.classList.add("text-slate-400");
+  }
   for (const section of root.querySelectorAll("[data-special-section]")) {
     const populated = [...section.querySelectorAll("[data-special-value]")]
       .some((value) => value.textContent.trim() !== "");
@@ -187,6 +195,28 @@ function decorateTelemetry(root = document) {
       status.textContent = String(code);
       status.classList.add("text-emerald-400");
     }
+  }
+}
+
+async function loadRelatedLogs(traceId, dialog) {
+  const container = dialog.querySelector("[data-trace-related-logs]");
+  if (!container) return;
+  try {
+    const response = await fetch(`/partials/traces/${encodeURIComponent(traceId)}/logs`, {
+      headers: { Accept: "text/html" },
+      cache: "no-store",
+    });
+    if (!response.ok) throw new Error("request failed");
+    const html = await response.text();
+    if (html.trim() === "") {
+      container.innerHTML = '<p class="text-sm text-slate-500">No related logs are currently retained.</p>';
+      return;
+    }
+    container.innerHTML = html;
+    formatTimestamps(container);
+    decorateTelemetry(container);
+  } catch {
+    container.innerHTML = '<p class="text-sm text-red-400">Related logs could not be loaded.</p>';
   }
 }
 
@@ -521,6 +551,7 @@ async function openTrace(opener) {
     formatTimestamps(dialog);
     decorateTelemetry(dialog);
     dialog.showModal();
+    loadRelatedLogs(traceId, dialog);
   } catch {
     // Leave the trace list usable when a detail request fails.
   }
@@ -561,6 +592,7 @@ async function openLog(opener) {
     const dialog = slot.querySelector("#log-dialog");
     if (!dialog) return;
     formatTimestamps(dialog);
+    decorateTelemetry(dialog);
     dialog.showModal();
   } catch {
     // Keep the log list usable when a retained entry disappears mid-request.

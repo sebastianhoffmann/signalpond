@@ -363,6 +363,41 @@ pub fn renderUpdates(store: *const Store, resource_registry: *const resources.Re
     return .{ .length = length, .done = state.done };
 }
 
+pub const TraceRenderState = struct {
+    page: RenderState,
+    trace_id: [16]u8,
+    done: bool = false,
+};
+
+pub fn beginTraceLogs(store: *const Store, trace_id: [16]u8) TraceRenderState {
+    return .{ .page = .{ .next = store.newestHandle(), .page_phase = .records }, .trace_id = trace_id };
+}
+
+pub fn renderTraceLogs(store: *const Store, resource_registry: *const resources.Registry, scope_registry: *const scopes.Registry, assets: *templates.Assets, state: *TraceRenderState, output: []u8) !struct { length: usize, done: bool } {
+    var length: usize = 0;
+    while (length < output.len and !state.done) {
+        if (state.page.current == null) {
+            while (state.page.next) |handle| {
+                const view = store.get(handle) orelse {
+                    state.done = true;
+                    break;
+                };
+                state.page.next = view.descriptor.previous;
+                if (!std.mem.eql(u8, &view.descriptor.trace_id, &state.trace_id)) continue;
+                state.page.current = handle;
+                state.page.item_part = 0;
+                state.page.source_index = 0;
+                break;
+            } else state.done = true;
+            if (state.done) break;
+        }
+        try assets.ensureLogItem();
+        if (!try renderLogItem(store, resource_registry, scope_registry, assets.log_item.parts, &state.page, output, &length)) break;
+        if (state.page.page_phase == .gap) state.done = true;
+    }
+    return .{ .length = length, .done = state.done };
+}
+
 fn renderLayout(parts: []const templates.LayoutPart, state: *RenderState, output: []u8, length: *usize) bool {
     while (state.layout_part < parts.len) {
         switch (parts[state.layout_part]) {
@@ -700,6 +735,7 @@ test "log page streams and escapes its body" {
     try std.testing.expect(std.mem.indexOf(u8, detail_rendered, "id=\"log-dialog\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail_rendered, ">meter ") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail_rendered, "data-scope-open") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail_rendered, "data-correlation-trace") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail_rendered, "db.system.name") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail_rendered, "postgresql") != null);
     try std.testing.expect(std.mem.indexOf(u8, detail_rendered, "custom.key") != null);
@@ -720,6 +756,59 @@ test "log page streams and escapes its body" {
     try std.testing.expect(std.mem.indexOf(u8, update_rendered, "<title>") == null);
     var no_updates = beginUpdates(&store, store.newestSequence());
     const empty = try renderUpdates(&store, &registries.resources, &registries.scopes, &assets, &no_updates, &chunk);
+    try std.testing.expect(empty.done);
+    try std.testing.expectEqual(@as(usize, 0), empty.length);
+}
+
+test "trace log partial streams only correlated entries" {
+    var registries = try TestRegistries.init();
+    defer registries.deinit();
+    var metadata: [32 * 1024]u8 = undefined;
+    var store = try Store.init(&metadata, std.heap.pageSize());
+    defer store.deinit();
+    var trace_a: [16]u8 = @splat(0);
+    trace_a[0] = 1;
+    var trace_b: [16]u8 = @splat(0);
+    trace_b[0] = 2;
+    const inputs = [_]struct { trace_id: [16]u8, record: []const u8 }{
+        .{ .trace_id = trace_a, .record = "\x2a\x0b\x0a\x09match one" },
+        .{ .trace_id = trace_b, .record = "\x2a\x07\x0a\x05other" },
+        .{ .trace_id = trace_a, .record = "\x2a\x0b\x0a\x09match two" },
+    };
+    for (inputs) |input| _ = try store.insert(.{
+        .resource_id = 0,
+        .scope_id = 0,
+        .record = input.record,
+        .timestamp = 0,
+        .observed_timestamp = 0,
+        .trace_id = input.trace_id,
+        .span_id = @splat(0),
+        .severity = 0,
+    });
+
+    var assets = try templates.Assets.init(std.testing.allocator, std.testing.io);
+    defer assets.deinit();
+    var state = beginTraceLogs(&store, trace_a);
+    var complete: [4096]u8 = undefined;
+    var complete_length: usize = 0;
+    var chunk: [79]u8 = undefined;
+    while (true) {
+        const result = try renderTraceLogs(&store, &registries.resources, &registries.scopes, &assets, &state, &chunk);
+        @memcpy(complete[complete_length..][0..result.length], chunk[0..result.length]);
+        complete_length += result.length;
+        if (result.done) break;
+    }
+    const rendered = complete[0..complete_length];
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "match one") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "match two") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "other") == null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "data-log-open") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "<title>") == null);
+
+    var trace_c: [16]u8 = @splat(0);
+    trace_c[0] = 3;
+    var no_matches = beginTraceLogs(&store, trace_c);
+    const empty = try renderTraceLogs(&store, &registries.resources, &registries.scopes, &assets, &no_matches, &chunk);
     try std.testing.expect(empty.done);
     try std.testing.expectEqual(@as(usize, 0), empty.length);
 }
