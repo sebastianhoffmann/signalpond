@@ -1,5 +1,6 @@
 const std = @import("std");
 const config_mod = @import("config.zig");
+const gzip = @import("gzip.zig");
 const http1 = @import("http1.zig");
 const memory = @import("memory.zig");
 const log_storage = @import("logs.zig");
@@ -54,6 +55,7 @@ const Connection = struct {
     body_len: usize = 0,
     body_expected: usize = 0,
     signal: otlp.Signal = .logs,
+    content_encoding: http1.ContentEncoding = .identity,
     keep_alive: bool = false,
     output_head_len: usize = 0,
     output_head_sent: usize = 0,
@@ -104,6 +106,7 @@ pub const Server = struct {
     output_buffers: []u8,
     body_owners: []?usize,
     body_buffers: []u8,
+    decoded_body_buffers: []u8,
     resources: resource_storage.Registry,
     scopes: scope_storage.Registry,
     logs_store: log_storage.Store,
@@ -138,6 +141,7 @@ pub const Server = struct {
         const body_owners = try ingestion.alloc(?usize, slot_count);
         @memset(body_owners, null);
         const body_buffers = try ingestion.alloc(u8, slot_count * config.max_request_bytes);
+        const decoded_body_buffers = try ingestion.alloc(u8, slot_count * config.max_request_bytes);
         layout.ingestion.used = ingestion_fba.end_index;
         layout.ingestion.high_water = ingestion_fba.end_index;
 
@@ -168,6 +172,7 @@ pub const Server = struct {
             .output_buffers = output_buffers,
             .body_owners = body_owners,
             .body_buffers = body_buffers,
+            .decoded_body_buffers = decoded_body_buffers,
             .resources = resources,
             .scopes = scopes,
             .logs_store = logs_store,
@@ -445,9 +450,14 @@ pub const Server = struct {
             self.prepareProtocolError(index, "413 Content Too Large", "request body exceeds configured limit", false, .close);
             return;
         }
-        if (!head.content_type_protobuf or !head.content_encoding_identity) {
+        if (!head.content_type_protobuf) {
             self.discardInput(index, head_len, 0);
-            self.prepareProtocolError(index, "415 Unsupported Media Type", "expected uncompressed application/x-protobuf", false, .close);
+            self.prepareProtocolError(index, "415 Unsupported Media Type", "expected application/x-protobuf", false, .close);
+            return;
+        }
+        if (head.content_encoding == .unsupported) {
+            self.discardInput(index, head_len, 0);
+            self.prepareProtocolError(index, "415 Unsupported Media Type", "expected identity or gzip content encoding", false, .close);
             return;
         }
         const slot = self.acquireBodySlot(index) orelse {
@@ -461,6 +471,7 @@ pub const Server = struct {
         conn.body_expected = content_length;
         conn.body_len = 0;
         conn.signal = signal;
+        conn.content_encoding = head.content_encoding;
         const extra = conn.input_len - head_len;
         const initial = @min(extra, content_length);
         if (initial != 0) @memcpy(self.bodyBuffer(slot)[0..initial], self.inputBuffer(index)[head_len..][0..initial]);
@@ -495,7 +506,18 @@ pub const Server = struct {
 
     fn processOtlp(self: *Server, index: usize) void {
         const conn = &self.connections[index];
-        const body = self.bodyBuffer(conn.body_slot.?)[0..conn.body_len];
+        const wire_body = self.bodyBuffer(conn.body_slot.?)[0..conn.body_len];
+        const body = switch (conn.content_encoding) {
+            .identity => wire_body,
+            .gzip => gzip.decompress(wire_body, self.decodedBodyBuffer(conn.body_slot.?)) catch |err| {
+                self.counters.bad_requests += 1;
+                self.releaseBodySlot(index);
+                const status = if (err == error.OutputTooLarge) "413 Content Too Large" else "400 Bad Request";
+                self.prepareProtocolError(index, status, @errorName(err), conn.keep_alive, if (conn.keep_alive) .keep_alive else .close);
+                return;
+            },
+            .unsupported => unreachable,
+        };
         _ = otlp.decode(conn.signal, body, .{}) catch |err| {
             self.counters.bad_requests += 1;
             self.releaseBodySlot(index);
@@ -566,6 +588,7 @@ pub const Server = struct {
         conn.scan_pos = 0;
         conn.body_len = 0;
         conn.body_expected = 0;
+        conn.content_encoding = .identity;
         conn.keep_alive = false;
         conn.html_render_state = .none;
         conn.html_finished = false;
@@ -966,6 +989,11 @@ pub const Server = struct {
     fn bodyBuffer(self: *Server, index: usize) []u8 {
         const start = index * self.config.max_request_bytes;
         return self.body_buffers[start..][0..self.config.max_request_bytes];
+    }
+
+    fn decodedBodyBuffer(self: *Server, index: usize) []u8 {
+        const start = index * self.config.max_request_bytes;
+        return self.decoded_body_buffers[start..][0..self.config.max_request_bytes];
     }
 
     fn nowMs(self: *Server) i64 {

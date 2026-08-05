@@ -81,7 +81,7 @@ pub const Layout = struct {
 
         var ingestion_capacity: usize = pool_slack;
         ingestion_capacity = try add(ingestion_capacity, try mul(ingestion_slots, @sizeOf(?usize)));
-        ingestion_capacity = try add(ingestion_capacity, try mul(ingestion_slots, limits.max_request_bytes));
+        ingestion_capacity = try add(ingestion_capacity, try mul(ingestion_slots, try mul(limits.max_request_bytes, 2)));
 
         var per_client: usize = connection_state_reservation;
         per_client = try add(per_client, limits.max_header_bytes);
@@ -166,6 +166,7 @@ test "layout adds derived operational memory to signal storage" {
     try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024) + layout.resources.capacity + layout.scopes.capacity + layout.operationalCapacity(), layout.totalMemoryCapacity());
     try std.testing.expect(layout.total < layout.totalMemoryCapacity());
     try std.testing.expectEqual(@as(usize, 4), layout.ingestion_slots);
+    try std.testing.expectEqual(pool_slack + 4 * @sizeOf(?usize) + 4 * 2 * 4 * 1024 * 1024, layout.ingestion.capacity);
     try std.testing.expect(layout.operationalCapacity() > 16 * 1024 * 1024);
 }
 

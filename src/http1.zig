@@ -8,8 +8,14 @@ pub const Head = struct {
     keep_alive: bool,
     expect_continue: bool,
     content_type_protobuf: bool,
-    content_encoding_identity: bool,
+    content_encoding: ContentEncoding,
     has_transfer_encoding: bool,
+};
+
+pub const ContentEncoding = enum {
+    identity,
+    gzip,
+    unsupported,
 };
 
 pub fn parseHead(input: []const u8) !Head {
@@ -54,7 +60,11 @@ pub fn parseHead(input: []const u8) !Head {
         .keep_alive = keep_alive,
         .expect_continue = expect_continue,
         .content_type_protobuf = if (parsed.content_type) |value| isProtobufContentType(value) else false,
-        .content_encoding_identity = parsed.transfer_compression == .identity,
+        .content_encoding = switch (parsed.transfer_compression) {
+            .identity => .identity,
+            .gzip => .gzip,
+            else => .unsupported,
+        },
         .has_transfer_encoding = parsed.transfer_encoding != .none,
     };
 }
@@ -107,6 +117,29 @@ test "parses the bounded OTLP header subset" {
     try std.testing.expectEqual(@as(?usize, 8), head.content_length);
     try std.testing.expect(head.keep_alive);
     try std.testing.expect(head.content_type_protobuf);
+    try std.testing.expectEqual(ContentEncoding.identity, head.content_encoding);
+}
+
+test "recognizes gzip content encoding" {
+    const head = try parseHead(
+        "POST /v1/logs HTTP/1.1\r\n" ++
+            "Host: localhost:4318\r\n" ++
+            "Content-Type: application/x-protobuf\r\n" ++
+            "Content-Encoding: gzip\r\n" ++
+            "Content-Length: 8\r\n\r\n",
+    );
+    try std.testing.expectEqual(ContentEncoding.gzip, head.content_encoding);
+}
+
+test "marks other recognized content encodings unsupported" {
+    const head = try parseHead(
+        "POST /v1/logs HTTP/1.1\r\n" ++
+            "Host: localhost:4318\r\n" ++
+            "Content-Type: application/x-protobuf\r\n" ++
+            "Content-Encoding: deflate\r\n" ++
+            "Content-Length: 8\r\n\r\n",
+    );
+    try std.testing.expectEqual(ContentEncoding.unsupported, head.content_encoding);
 }
 
 test "rejects framing ambiguity and malformed names" {
