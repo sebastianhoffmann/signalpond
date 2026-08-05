@@ -157,9 +157,9 @@ Mutual TLS and OAuth client-credential acquisition are not part of the initial
 plan. A TLS proxy can terminate mutual TLS without adding TLS code to Monit.
 The OTLP clients must still supply their client certificates.
 
-## Planned OIDC session renewal
+## OIDC session renewal
 
-Implement OIDC session renewal in these steps.
+OIDC session renewal uses these steps.
 
 ### Step 1: Reauthenticate background requests (implemented)
 
@@ -199,7 +199,7 @@ returned refresh token in an encrypted, `HttpOnly` browser-session cookie. A
 session without a refresh token uses the Step 1 reauthentication flow when it
 expires.
 
-### Step 3: Refresh the session in the backend
+### Step 3: Refresh the session in the backend (implemented)
 
 When the local Monit session has expired and a usable refresh token is
 present, refresh it through the provider's token endpoint before handling the

@@ -3,7 +3,7 @@ const resources = @import("resources.zig");
 const scopes = @import("scopes.zig");
 
 pub const response_bytes_per_client = 12 * 1024;
-pub const connection_state_reservation = 256;
+pub const connection_state_reservation = 288;
 pub const pollfd_reservation = 16;
 pub const max_inflight_request_slots = 4;
 pub const runtime_capacity = 64 * 1024;

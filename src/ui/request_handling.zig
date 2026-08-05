@@ -27,7 +27,7 @@ pub fn handleHead(self: *server_mod.Server, index: usize, head: http1.Head, head
         return;
     };
     switch (auth) {
-        .allow => {},
+        .allow => |headers| self.setExtraResponseHeaders(index, headers),
         .respond => |response| {
             self.discardInput(index, head_len, 0);
             if (response.head_len == 0 or response.total_len < response.head_len) return self.closeConnection(index);

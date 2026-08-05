@@ -15,8 +15,10 @@ const session_lifetime_seconds: i64 = 8 * 60 * 60;
 const max_http_response_bytes = 64 * 1024;
 const max_url_bytes = 4096;
 const max_original_target_bytes = 1024;
+const max_cookie_path_bytes = 1024;
 const max_cookie_value_bytes = 4096;
 const max_refresh_token_bytes = 2048;
+const max_cookie_headers_bytes = 6 * 1024;
 const max_client_secret_bytes = 1024;
 const max_jwks = 8;
 
@@ -74,6 +76,7 @@ const Active = struct {
     key_count: usize = 0,
     response: [max_http_response_bytes]u8 = undefined,
     token: [max_http_response_bytes]u8 = undefined,
+    cookie_headers: [max_cookie_headers_bytes]u8 = undefined,
 };
 
 const State = union(enum) {
@@ -90,7 +93,7 @@ pub const PreparedResponse = struct {
 };
 
 pub const Decision = union(enum) {
-    allow,
+    allow: []const u8,
     respond: PreparedResponse,
 };
 
@@ -124,7 +127,7 @@ pub fn deinit() void {
 
 pub fn authenticate(target: []const u8, cookie_header: ?[]const u8, output: []u8) !Decision {
     const active = switch (state) {
-        .none => return .allow,
+        .none => return .{ .allow = &.{} },
         .oidc => |*value| value,
     };
 
@@ -133,20 +136,37 @@ pub fn authenticate(target: []const u8, cookie_header: ?[]const u8, output: []u8
             prepareError(output, "400 Bad Request", @errorName(err), active) };
     }
 
-    const authenticated = if (cookie_header) |header|
-        if (findCookie(header, session_cookie_name)) |cookie| validSession(active, cookie) else false
-    else
-        false;
+    const session_cookie = if (cookie_header) |header| findCookie(header, session_cookie_name) else null;
+    const authenticated = if (session_cookie) |cookie| validSession(active, cookie) else false;
 
     if (std.mem.eql(u8, targetPath(target), reauthenticate_path)) {
-        if (authenticated) return .{ .respond = prepareReauthenticated(output) };
-        return .{ .respond = try prepareChallenge(active, reauthenticate_path, output) };
+        if (authenticated) return .{ .respond = prepareReauthenticated(output, &.{}) };
+    } else if (authenticated) return .{ .allow = &.{} };
+
+    if (cookie_header) |header| {
+        if (findCookie(header, refresh_cookie_name)) |cookie| {
+            const refresh = refreshSession(active, cookie) catch |err| switch (err) {
+                error.InvalidRefreshCookie, error.RefreshTokenRejected => {
+                    const clear_headers = try prepareClearAuthHeaders(active);
+                    if (isPartialTarget(target)) return .{ .respond = prepareUnauthorized(output, clear_headers) };
+                    return .{ .respond = try prepareChallenge(active, target, output, clear_headers) };
+                },
+                else => return err,
+            };
+            if (std.mem.eql(u8, targetPath(target), reauthenticate_path)) {
+                return .{ .respond = prepareReauthenticated(output, refresh) };
+            }
+            return .{ .allow = refresh };
+        }
     }
-    if (authenticated) return .allow;
 
-    if (isPartialTarget(target)) return .{ .respond = prepareUnauthorized(output) };
+    const clear_headers = if (session_cookie != null) try prepareClearAuthHeaders(active) else &.{};
+    if (std.mem.eql(u8, targetPath(target), reauthenticate_path)) {
+        return .{ .respond = try prepareChallenge(active, reauthenticate_path, output, clear_headers) };
+    }
+    if (isPartialTarget(target)) return .{ .respond = prepareUnauthorized(output, clear_headers) };
 
-    return .{ .respond = try prepareChallenge(active, target, output) };
+    return .{ .respond = try prepareChallenge(active, target, output, clear_headers) };
 }
 
 fn isPartialTarget(target: []const u8) bool {
@@ -154,17 +174,16 @@ fn isPartialTarget(target: []const u8) bool {
     return std.mem.startsWith(u8, path, "/partials/");
 }
 
-fn prepareUnauthorized(output: []u8) PreparedResponse {
-    const response = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n";
-    if (response.len > output.len) return .{ .head_len = 0, .total_len = 0 };
-    @memcpy(output[0..response.len], response);
-    return .{ .head_len = response.len, .total_len = response.len };
+fn prepareUnauthorized(output: []u8, extra_headers: []const u8) PreparedResponse {
+    var writer: std.Io.Writer = .fixed(output);
+    writer.print("HTTP/1.1 401 Unauthorized\r\n{s}Content-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", .{extra_headers}) catch return .{ .head_len = 0, .total_len = 0 };
+    return .{ .head_len = writer.end, .total_len = writer.end };
 }
 
-fn prepareReauthenticated(output: []u8) PreparedResponse {
+fn prepareReauthenticated(output: []u8, extra_headers: []const u8) PreparedResponse {
     const body = "<!doctype html><meta charset=utf-8><title>Signed in</title><script>if(window.opener)window.opener.postMessage('monit:oidc-reauthenticated',window.location.origin);if(typeof BroadcastChannel==='function'){const c=new BroadcastChannel('monit-oidc');c.postMessage('reauthenticated');c.close()}window.close()</script>Signed in. You can close this window.\n";
     var writer: std.Io.Writer = .fixed(output);
-    writer.print("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'\r\nReferrer-Policy: no-referrer\r\nContent-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{s}", .{ body.len, body }) catch return .{ .head_len = 0, .total_len = 0 };
+    writer.print("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'\r\nReferrer-Policy: no-referrer\r\n{s}Content-Length: {d}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{s}", .{ extra_headers, body.len, body }) catch return .{ .head_len = 0, .total_len = 0 };
     const head_len = std.mem.indexOf(u8, writer.buffered(), "\r\n\r\n").? + 4;
     return .{ .head_len = head_len, .total_len = writer.end };
 }
@@ -184,6 +203,7 @@ fn setCallbackAndCookiePath(active: *Active) !void {
     const uri = try std.Uri.parse(active.public_url.slice());
     var path_buffer: [max_url_bytes]u8 = undefined;
     const path = try uri.path.toRaw(&path_buffer);
+    if (path.len > max_cookie_path_bytes) return error.InvalidOidcUrl;
     for (path) |byte| {
         if (byte == ';' or byte < 0x20 or byte == 0x7f) return error.InvalidOidcUrl;
     }
@@ -289,7 +309,12 @@ fn refreshKeys(active: *Active) !void {
     if (active.key_count == 0) return error.NoSupportedOidcSigningKeys;
 }
 
-fn fetch(active: *Active, url: []const u8, payload: ?[]const u8, headers: std.http.Client.Request.Headers) ![]const u8 {
+const HttpResponse = struct {
+    status: std.http.Status,
+    body: []const u8,
+};
+
+fn fetchResponse(active: *Active, url: []const u8, payload: ?[]const u8, headers: std.http.Client.Request.Headers) !HttpResponse {
     var fba = std.heap.FixedBufferAllocator.init(active.scratch);
     var client: std.http.Client = .{ .allocator = fba.allocator(), .io = active.io };
     defer client.deinit();
@@ -303,11 +328,16 @@ fn fetch(active: *Active, url: []const u8, payload: ?[]const u8, headers: std.ht
         .redirect_behavior = .not_allowed,
         .keep_alive = false,
     });
-    if (result.status != .ok) return error.OidcHttpFailure;
-    return writer.buffered();
+    return .{ .status = result.status, .body = writer.buffered() };
 }
 
-fn prepareChallenge(active: *Active, target: []const u8, output: []u8) !PreparedResponse {
+fn fetch(active: *Active, url: []const u8, payload: ?[]const u8, headers: std.http.Client.Request.Headers) ![]const u8 {
+    const response = try fetchResponse(active, url, payload, headers);
+    if (response.status != .ok) return error.OidcHttpFailure;
+    return response.body;
+}
+
+fn prepareChallenge(active: *Active, target: []const u8, output: []u8, extra_headers: []const u8) !PreparedResponse {
     if (!validReturnTarget(target)) return error.InvalidReturnTarget;
 
     var verifier_raw: [32]u8 = undefined;
@@ -358,13 +388,14 @@ fn prepareChallenge(active: *Active, target: []const u8, output: []u8) !Prepared
     try writeUrlEncoded(&location_writer, &nonce_text);
 
     var writer: std.Io.Writer = .fixed(output);
-    try writer.print("HTTP/1.1 302 Found\r\nLocation: {s}\r\nSet-Cookie: {s}={s}; Path={s}{s}; HttpOnly; SameSite=Lax; Max-Age={d}\r\nContent-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", .{
+    try writer.print("HTTP/1.1 302 Found\r\nLocation: {s}\r\nSet-Cookie: {s}={s}; Path={s}{s}; HttpOnly; SameSite=Lax; Max-Age={d}\r\n{s}Content-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n", .{
         location_writer.buffered(),
         flow_cookie_name,
         sealed_cookie,
         callbackCookiePath(active),
         if (active.secure_cookies) "; Secure" else "",
         flow_lifetime_seconds,
+        extra_headers,
     });
     return .{ .head_len = writer.end, .total_len = writer.end };
 }
@@ -393,7 +424,7 @@ fn handleCallback(active: *Active, target: []const u8, cookie_header: ?[]const u
     if (try queryValue(query, "error", &error_buffer)) |authorization_error| {
         if (request_offline_access and std.mem.eql(u8, authorization_error, "invalid_scope")) {
             request_offline_access = false;
-            return prepareChallenge(active, flow.target, output);
+            return prepareChallenge(active, flow.target, output, &.{});
         }
         return error.OidcAuthorizationFailed;
     }
@@ -419,28 +450,18 @@ fn handleCallback(active: *Active, target: []const u8, cookie_header: ?[]const u
     var headers: std.http.Client.Request.Headers = .{};
     headers.content_type = .{ .override = "application/x-www-form-urlencoded" };
     var authorization_buffer: [3072]u8 = undefined;
-    if (active.client_secret_len != 0) {
-        var credentials_buffer: [max_url_bytes]u8 = undefined;
-        var credentials_writer: std.Io.Writer = .fixed(&credentials_buffer);
-        try writeUrlEncoded(&credentials_writer, active.client_id.slice());
-        try credentials_writer.writeByte(':');
-        try writeUrlEncoded(&credentials_writer, active.client_secret[0..active.client_secret_len]);
-        const credentials = credentials_writer.buffered();
-        const encoded_len = base64.Encoder.calcSize(credentials.len);
-        if (7 + encoded_len > authorization_buffer.len) return error.OidcClientCredentialsTooLong;
-        @memcpy(authorization_buffer[0..6], "Basic ");
-        _ = base64.Encoder.encode(authorization_buffer[6 .. 6 + encoded_len], credentials);
-        headers.authorization = .{ .override = authorization_buffer[0 .. 6 + encoded_len] };
-    }
+    try setClientAuthorization(active, &headers, &authorization_buffer);
 
     const token_response = try fetch(active, active.token_endpoint.slice(), form.buffered(), headers);
     const TokenResponse = struct {
+        access_token: []const u8,
         id_token: []const u8,
         expires_in: u64,
         refresh_token: ?[]const u8 = null,
     };
     var fba = std.heap.FixedBufferAllocator.init(active.scratch);
     const document = try std.json.parseFromSliceLeaky(TokenResponse, fba.allocator(), token_response, .{ .ignore_unknown_fields = true });
+    if (document.access_token.len == 0) return error.InvalidAccessToken;
     if (document.id_token.len == 0 or document.id_token.len > active.token.len) return error.InvalidIdToken;
     @memcpy(active.token[0..document.id_token.len], document.id_token);
     const id_token = active.token[0..document.id_token.len];
@@ -503,6 +524,21 @@ fn handleCallback(active: *Active, target: []const u8, cookie_header: ?[]const u
     return .{ .head_len = writer.end, .total_len = writer.end };
 }
 
+fn setClientAuthorization(active: *const Active, headers: *std.http.Client.Request.Headers, authorization_buffer: []u8) !void {
+    if (active.client_secret_len == 0) return;
+    var credentials_buffer: [max_url_bytes]u8 = undefined;
+    var credentials_writer: std.Io.Writer = .fixed(&credentials_buffer);
+    try writeUrlEncoded(&credentials_writer, active.client_id.slice());
+    try credentials_writer.writeByte(':');
+    try writeUrlEncoded(&credentials_writer, active.client_secret[0..active.client_secret_len]);
+    const credentials = credentials_writer.buffered();
+    const encoded_len = base64.Encoder.calcSize(credentials.len);
+    if (6 + encoded_len > authorization_buffer.len) return error.OidcClientCredentialsTooLong;
+    @memcpy(authorization_buffer[0..6], "Basic ");
+    _ = base64.Encoder.encode(authorization_buffer[6 .. 6 + encoded_len], credentials);
+    headers.authorization = .{ .override = authorization_buffer[0 .. 6 + encoded_len] };
+}
+
 fn parseFlow(active: *Active, plain: []const u8) !Flow {
     if (plain.len < 107 or plain[0] != 1) return error.InvalidOidcFlowCookie;
     const expiry: i64 = @bitCast(std.mem.readInt(u64, plain[1..9], .big));
@@ -527,12 +563,115 @@ fn validSession(active: *Active, cookie: []const u8) bool {
     return expiry >= nowSeconds(active);
 }
 
+fn refreshSession(active: *Active, cookie: []const u8) ![]const u8 {
+    var refresh_plain: [1 + max_refresh_token_bytes]u8 = undefined;
+    const opened = open(active, refresh_cookie_name, cookie, &refresh_plain) catch return error.InvalidRefreshCookie;
+    if (opened.len <= 1 or opened[0] != 1) return error.InvalidRefreshCookie;
+    const refresh_token = opened[1..];
+
+    var form_buffer: [max_refresh_token_bytes * 3 + 512]u8 = undefined;
+    var form: std.Io.Writer = .fixed(&form_buffer);
+    try form.writeAll("grant_type=refresh_token&refresh_token=");
+    try writeUrlEncoded(&form, refresh_token);
+    if (active.client_secret_len == 0) {
+        try form.writeAll("&client_id=");
+        try writeUrlEncoded(&form, active.client_id.slice());
+    }
+
+    var headers: std.http.Client.Request.Headers = .{};
+    headers.content_type = .{ .override = "application/x-www-form-urlencoded" };
+    var authorization_buffer: [3072]u8 = undefined;
+    try setClientAuthorization(active, &headers, &authorization_buffer);
+
+    const response = try fetchResponse(active, active.token_endpoint.slice(), form.buffered(), headers);
+    if (response.status != .ok) {
+        if (response.status == .bad_request and refreshTokenWasRejected(active, response.body)) return error.RefreshTokenRejected;
+        return error.OidcHttpFailure;
+    }
+
+    const TokenResponse = struct {
+        access_token: []const u8,
+        expires_in: u64,
+        id_token: ?[]const u8 = null,
+        refresh_token: ?[]const u8 = null,
+    };
+    var fba = std.heap.FixedBufferAllocator.init(active.scratch);
+    const document = try std.json.parseFromSliceLeaky(TokenResponse, fba.allocator(), response.body, .{ .ignore_unknown_fields = true });
+    if (document.access_token.len == 0) return error.InvalidAccessToken;
+    if (document.expires_in == 0) return error.InvalidTokenLifetime;
+
+    var replacement_buffer: [max_refresh_token_bytes]u8 = undefined;
+    const replacement: ?[]const u8 = if (document.refresh_token) |value| value: {
+        if (value.len == 0 or value.len > replacement_buffer.len) return error.InvalidRefreshToken;
+        @memcpy(replacement_buffer[0..value.len], value);
+        break :value replacement_buffer[0..value.len];
+    } else null;
+
+    if (document.id_token) |value| {
+        if (value.len == 0 or value.len > active.token.len) return error.InvalidIdToken;
+        @memcpy(active.token[0..value.len], value);
+        try validateIdToken(active, active.token[0..value.len], null);
+    }
+
+    const session_lifetime: i64 = @intCast(@min(document.expires_in, @as(u64, @intCast(session_lifetime_seconds))));
+    const session_expiry = std.math.add(i64, nowSeconds(active), session_lifetime) catch return error.InvalidTokenLifetime;
+    var session_plain: [1 + 8 + 16]u8 = undefined;
+    session_plain[0] = 1;
+    std.mem.writeInt(u64, session_plain[1..9], @bitCast(session_expiry), .big);
+    try active.io.randomSecure(session_plain[9..25]);
+    var session_cookie_value: [max_cookie_value_bytes]u8 = undefined;
+    const session_cookie = try seal(active, session_cookie_name, &session_plain, &session_cookie_value);
+
+    var writer: std.Io.Writer = .fixed(&active.cookie_headers);
+    try writer.print("Set-Cookie: {s}={s}; Path={s}{s}; HttpOnly; SameSite=Lax; Max-Age={d}\r\n", .{
+        session_cookie_name,
+        session_cookie,
+        active.cookie_path.slice(),
+        if (active.secure_cookies) "; Secure" else "",
+        session_expiry - nowSeconds(active),
+    });
+    if (replacement) |value| {
+        var refresh_cookie_value: [max_cookie_value_bytes]u8 = undefined;
+        var replacement_plain: [1 + max_refresh_token_bytes]u8 = undefined;
+        replacement_plain[0] = 1;
+        @memcpy(replacement_plain[1..][0..value.len], value);
+        const replacement_cookie = try seal(active, refresh_cookie_name, replacement_plain[0 .. 1 + value.len], &refresh_cookie_value);
+        try writer.print("Set-Cookie: {s}={s}; Path={s}{s}; HttpOnly; SameSite=Lax\r\n", .{
+            refresh_cookie_name,
+            replacement_cookie,
+            active.cookie_path.slice(),
+            if (active.secure_cookies) "; Secure" else "",
+        });
+    }
+    return writer.buffered();
+}
+
+fn refreshTokenWasRejected(active: *Active, body: []const u8) bool {
+    const ErrorResponse = struct { @"error": []const u8 };
+    var fba = std.heap.FixedBufferAllocator.init(active.scratch);
+    const document = std.json.parseFromSliceLeaky(ErrorResponse, fba.allocator(), body, .{ .ignore_unknown_fields = true }) catch return false;
+    return std.mem.eql(u8, document.@"error", "invalid_grant");
+}
+
+fn prepareClearAuthHeaders(active: *Active) ![]const u8 {
+    var writer: std.Io.Writer = .fixed(&active.cookie_headers);
+    try writer.print("Set-Cookie: {s}=; Path={s}{s}; HttpOnly; SameSite=Lax; Max-Age=0\r\nSet-Cookie: {s}=; Path={s}{s}; HttpOnly; SameSite=Lax; Max-Age=0\r\n", .{
+        session_cookie_name,
+        active.cookie_path.slice(),
+        if (active.secure_cookies) "; Secure" else "",
+        refresh_cookie_name,
+        active.cookie_path.slice(),
+        if (active.secure_cookies) "; Secure" else "",
+    });
+    return writer.buffered();
+}
+
 const JwtHeader = struct {
     alg: []const u8,
     kid: ?[]const u8 = null,
 };
 
-fn validateIdToken(active: *Active, token: []const u8, expected_nonce: []const u8) !void {
+fn validateIdToken(active: *Active, token: []const u8, expected_nonce: ?[]const u8) !void {
     const first_dot = std.mem.indexOfScalar(u8, token, '.') orelse return error.InvalidIdToken;
     const second_dot = std.mem.indexOfScalarPos(u8, token, first_dot + 1, '.') orelse return error.InvalidIdToken;
     if (std.mem.indexOfScalarPos(u8, token, second_dot + 1, '.') != null) return error.InvalidIdToken;
@@ -576,8 +715,10 @@ fn validateIdToken(active: *Active, token: []const u8, expected_nonce: []const u
         const not_before = jsonInteger(not_before_value) orelse return error.InvalidIdTokenClaims;
         if (not_before > nowSeconds(active) + 60) return error.InvalidIdTokenClaims;
     }
-    const nonce = jsonString(object.get("nonce") orelse return error.InvalidIdTokenClaims) orelse return error.InvalidIdTokenClaims;
-    if (!std.mem.eql(u8, nonce, expected_nonce)) return error.InvalidIdTokenNonce;
+    if (expected_nonce) |expected| {
+        const nonce = jsonString(object.get("nonce") orelse return error.InvalidIdTokenClaims) orelse return error.InvalidIdTokenClaims;
+        if (!std.mem.eql(u8, nonce, expected)) return error.InvalidIdTokenNonce;
+    }
     const subject = jsonString(object.get("sub") orelse return error.InvalidIdTokenClaims) orelse return error.InvalidIdTokenClaims;
     if (subject.len == 0) return error.InvalidIdTokenClaims;
 }
@@ -791,6 +932,8 @@ test "partial requests isolate reauthentication" {
     try active.cookie_path.set("/");
     state = .{ .oidc = active };
     defer state = .none;
+    request_offline_access = true;
+    defer request_offline_access = true;
 
     var output: [4096]u8 = undefined;
     const partial = try authenticate("/partials/traces?after=1", null, &output);
@@ -810,10 +953,22 @@ test "partial requests isolate reauthentication" {
 
     var session_plain: [25]u8 = @splat(0);
     session_plain[0] = 1;
-    std.mem.writeInt(u64, session_plain[1..9], @bitCast(nowSeconds(&state.oidc) + 60), .big);
     var encoded: [max_cookie_value_bytes]u8 = undefined;
-    const cookie = try seal(&state.oidc, session_cookie_name, &session_plain, &encoded);
     var header_buffer: [max_cookie_value_bytes + 32]u8 = undefined;
+
+    std.mem.writeInt(u64, session_plain[1..9], @bitCast(nowSeconds(&state.oidc) - 1), .big);
+    const expired_cookie = try seal(&state.oidc, session_cookie_name, &session_plain, &encoded);
+    const expired_header = try std.fmt.bufPrint(&header_buffer, "{s}={s}", .{ session_cookie_name, expired_cookie });
+    const expired = try authenticate("/partials/traces?after=1", expired_header, &output);
+    const expired_response = switch (expired) {
+        .respond => |response| response,
+        .allow => return error.TestExpectedEqual,
+    };
+    try std.testing.expect(std.mem.indexOf(u8, output[0..expired_response.total_len], "Set-Cookie: monit_session=;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output[0..expired_response.total_len], "Set-Cookie: monit_oidc_refresh=;") != null);
+
+    std.mem.writeInt(u64, session_plain[1..9], @bitCast(nowSeconds(&state.oidc) + 60), .big);
+    const cookie = try seal(&state.oidc, session_cookie_name, &session_plain, &encoded);
     const header = try std.fmt.bufPrint(&header_buffer, "{s}={s}", .{ session_cookie_name, cookie });
     const completed = try authenticate(reauthenticate_path, header, &output);
     const completed_response = switch (completed) {
@@ -822,6 +977,15 @@ test "partial requests isolate reauthentication" {
     };
     try std.testing.expect(std.mem.startsWith(u8, output[0..completed_response.total_len], "HTTP/1.1 200 OK\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, output[0..completed_response.total_len], "monit:oidc-reauthenticated") != null);
+}
+
+test "refresh token rejection recognizes invalid_grant only" {
+    var scratch: [4096]u8 = undefined;
+    var active: Active = undefined;
+    active.scratch = &scratch;
+    try std.testing.expect(refreshTokenWasRejected(&active, "{\"error\":\"invalid_grant\"}"));
+    try std.testing.expect(!refreshTokenWasRejected(&active, "{\"error\":\"invalid_client\"}"));
+    try std.testing.expect(!refreshTokenWasRejected(&active, "not json"));
 }
 
 test "ES256 ID tokens validate issuer audience expiry and nonce" {

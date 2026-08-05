@@ -65,6 +65,7 @@ const Connection = struct {
     output_head_sent: usize = 0,
     output_body: []const u8 = &.{},
     output_body_sent: usize = 0,
+    extra_response_headers: []const u8 = &.{},
     after_write: AfterWrite = .close,
     html_render_state: HtmlRenderState = .none,
     html_finished: bool = false,
@@ -460,12 +461,25 @@ pub const Server = struct {
         const conn = &self.connections[index];
         const output = self.outputBuffer(index);
         if (head.ptr != output.ptr) @memcpy(output[0..head.len], head);
-        conn.output_head_len = head.len;
+        var head_len = head.len;
+        var response_body = body;
+        const extra_headers = conn.extra_response_headers;
+        conn.extra_response_headers = &.{};
+        if (extra_headers.len != 0) {
+            const inline_body = body.len != 0 and body.ptr == output.ptr + head_len;
+            head_len = insertExtraResponseHeaders(output, head_len, if (inline_body) body.len else 0, extra_headers) catch return self.closeConnection(index);
+            if (inline_body) response_body = output[head_len..][0..body.len];
+        }
+        conn.output_head_len = head_len;
         conn.output_head_sent = 0;
-        conn.output_body = body;
+        conn.output_body = response_body;
         conn.output_body_sent = 0;
         conn.after_write = after;
         conn.state = .writing;
+    }
+
+    pub fn setExtraResponseHeaders(self: *Server, index: usize, headers: []const u8) void {
+        self.connections[index].extra_response_headers = headers;
     }
 
     pub fn acquireBodySlot(self: *Server, owner: usize) ?usize {
@@ -589,6 +603,17 @@ pub const Server = struct {
     }
 };
 
+fn insertExtraResponseHeaders(output: []u8, head_len: usize, inline_body_len: usize, extra_headers: []const u8) !usize {
+    if (head_len < 4 or !std.mem.eql(u8, output[head_len - 4 .. head_len], "\r\n\r\n")) return error.InvalidResponseHead;
+    const insertion = head_len - 2;
+    const moved_end = try std.math.add(usize, head_len, inline_body_len);
+    const new_end = try std.math.add(usize, moved_end, extra_headers.len);
+    if (new_end > output.len) return error.ResponseTooLarge;
+    std.mem.copyBackwards(u8, output[insertion + extra_headers.len .. new_end], output[insertion..moved_end]);
+    @memcpy(output[insertion..][0..extra_headers.len], extra_headers);
+    return head_len + extra_headers.len;
+}
+
 fn writeStatusJson(self: *Server, writer: *std.Io.Writer, uptime_ms: i64) !void {
     try writer.print(
         "{{\"build\":{{\"version\":\"{s}\",\"zig\":\"{s}\"}},\"uptime_ms\":{d},\"memory\":{{\"capacity_bytes\":{d},\"heap_address\":\"0x{x}\",\"storage\":{{\"capacity_bytes\":{d},",
@@ -699,6 +724,18 @@ test "bounded connection storage survives churn without growing" {
         slot.* = .{};
     }
     try std.testing.expectEqual(allocated_bytes, fixed.end_index);
+}
+
+test "extra response headers preserve an inline response body" {
+    const head = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+    const body = "test";
+    const extra = "Set-Cookie: session=new\r\n";
+    var output: [256]u8 = undefined;
+    @memcpy(output[0..head.len], head);
+    @memcpy(output[head.len..][0..body.len], body);
+    const new_head_len = try insertExtraResponseHeaders(&output, head.len, body.len, extra);
+    try std.testing.expectEqualStrings("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nSet-Cookie: session=new\r\n\r\n", output[0..new_head_len]);
+    try std.testing.expectEqualStrings(body, output[new_head_len..][0..body.len]);
 }
 
 test "status reports each store's independent capacity limits" {
