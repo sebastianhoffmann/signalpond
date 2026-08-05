@@ -1,52 +1,116 @@
 # Monit
 
-A fixed-memory, local-first OTLP dashboard. Backend milestone B2 accepts and
-retains uncompressed OTLP/HTTP protobuf logs, traces, and metrics. The UI
-listener exposes deliberately unstyled, incrementally streamed `/logs`,
-`/traces`, and `/metrics` pages as a storage proof; `/` redirects to `/traces`.
+## Purpose
 
-Requires the Zig snapshot declared in `build.zig.zon` or a compatible later 0.17 development snapshot.
+Monit is a live diagnostic server for OpenTelemetry data. It receives logs,
+traces, and metrics through the OpenTelemetry Protocol (OTLP). It keeps recent
+data in bounded stores and shows the data in a browser.
+
+Use Monit to inspect an application while you develop or test it. You can also
+use Monit in a production environment if its protocol support and retention
+model satisfy your requirements.
+
+Monit uses fixed limits for telemetry storage, request bodies, HTTP clients,
+and response buffers. It allocates these resources at startup. The telemetry
+stores do not grow after startup. When a store is full, Monit removes old data
+to make space for new data.
+
+## Requirements
+
+Monit requires Linux. It uses Linux memory files and file change notifications.
+
+Use the Zig snapshot that `build.zig.zon` specifies. You can also use a
+compatible later development snapshot of Zig 0.17.
+
+Bun is optional. You need Bun only when you change the user interface styles.
+
+## Build and run
+
+Run the tests:
 
 ```sh
 zig build test
+```
+
+Start Monit:
+
+```sh
 zig build run -- --storage-memory 256MiB --otlp-http 0.0.0.0:4318 --http 127.0.0.1:18888
 ```
 
-For UI development also run the tailwind watcher.
+Open `http://127.0.0.1:18888/` in a browser. The root page redirects to the
+traces page. Use `/logs`, `/traces`, and `/metrics` to open a specific page.
+
+Send OTLP/HTTP protobuf requests to these endpoints:
+
+| Data type | Endpoint |
+| --- | --- |
+| Logs | `/v1/logs` |
+| Traces | `/v1/traces` |
+| Metrics | `/v1/metrics` |
+
+Monit accepts request bodies without compression. It also accepts gzip
+compression. Monit does not accept chunked transfer encoding.
+
+The maximum request body size is 4 MiB by default. Use `--max-request` to
+change this limit.
+
+Run this command to see all command-line options:
+
+```sh
+zig build run -- --help
+```
+
+## Memory limits
+
+`--storage-memory` sets the total telemetry storage budget. The default budget
+is 256 MiB. Monit divides this budget as follows:
+
+| Store | Share | Default size |
+| --- | ---: | ---: |
+| Logs | 3/8 | 96 MiB |
+| Traces | 1/2 | 128 MiB |
+| Metrics | 1/8 | 32 MiB |
+
+Use `--memory` as an alias for `--storage-memory`.
+
+You can set a separate budget for each store. If you do this, specify all three
+of these options:
+
+- `--logs-memory`
+- `--traces-memory`
+- `--metrics-memory`
+
+The total storage budget must be at least 512 KiB. Each separate store budget
+must be at least 64 KiB.
+
+Monit also reserves memory for active requests, HTTP connections, response
+buffers, descriptors, and indexes. It calculates this memory from the request
+and client limits. This operational memory is in addition to the telemetry
+storage budget.
+
+Monit does not allocate application heap memory while it handles requests. It
+streams HTML responses in bounded chunks. It does not collect a complete page
+in memory.
+
+## Storage behavior
+
+Logs and spans use fixed descriptor rings and fixed payload buffers. Metrics
+use a fixed series table and a fixed point ring. A metric series stores its
+resource, scope, name, description, and unit one time. Its points refer to this
+series information.
+
+Monit stores only recent telemetry data. It is a diagnostic view, not a
+permanent telemetry archive.
+
+## User interface development
+
+Start the style watcher when you change the user interface styles:
 
 ```sh
 bun run css:watch
 ```
 
-Debug builds load `web/*.html` and `web/app.css` on demand after inotify marks
-the individual file dirty. Release builds embed those files. Regenerate the
-tracked minified stylesheet with `bun run css:build` before a release build.
-
-`--storage-memory` controls retained telemetry only and defaults to a 3/8 logs,
-1/2 traces, and 1/8 metrics split. Alternatively, specify all three of
-`--logs-memory`, `--traces-memory`, and `--metrics-memory`. Operational memory
-is calculated from the request and client limits and added to the fixed memory
-budget.
-`--memory` remains an alias for `--storage-memory`. Total storage below 512 KiB
-or an explicit signal store below 64 KiB is rejected.
-
-At startup, one application heap is reserved for fixed descriptors, indexes,
-metric series, and the calculated operational pools. Variable payload portions
-use fixed-size Linux `memfd` regions mapped twice adjacently; metadata memory
-plus physical payload capacity equals each configured signal budget. Runtime
-request bodies, HTTP state, response buffers, and connection slots are carved
-from the heap; request handling performs no application heap allocations.
-Chunked and compressed OTLP request bodies are deliberately rejected in B1.
-
-Logs and spans are generation-checked records in fixed descriptor rings backed
-directly by mirrored payload buffers, so an allocation crossing the physical
-boundary remains one contiguous slice. Metrics use a separate series table and
-point-descriptor ring: resource, scope, name, description, and unit are stored
-once per series rather than copied into every point. Trace and metric-series
-indexes contain only generation-safe handles. HTML routes traverse these stores
-directly and use bounded chunked output rather than collecting matches or
-buffering a page.
-
-The bounded decoder is audited against `opentelemetry-proto` v1.11.0; see
-[`proto/README.md`](proto/README.md). Tests include exact payloads captured from
-the stock .NET OTLP/HTTP exporter.
+Debug builds load user interface files from `web/`. They use file change
+notifications to reload a changed file. Release builds embed the user
+interface files in the executable.
