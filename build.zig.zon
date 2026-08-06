@@ -1,7 +1,0 @@
-.{
-    .name = .signalpond,
-    .version = "0.1.0-dev",
-    .minimum_zig_version = "0.17.0-dev.986+f3544a707",
-    .fingerprint = 0x9ec76521546dc8f,
-    .paths = .{ "build.zig", "build.zig.zon", "package.json", "bun.lock", "tools", "src", "testdata", "proto", "web", "docs", "README.md", "LICENSE" },
-}

@@ -115,6 +115,6 @@ Start the style watcher when you change the user interface styles:
 bun run css:watch
 ```
 
-Debug builds load user interface files from `web/`. They use file change
+Debug builds load user interface files from `src/ui/web/`. They use file change
 notifications to reload a changed file. Release builds embed the user
 interface files in the executable.

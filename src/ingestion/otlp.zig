@@ -785,7 +785,7 @@ test "official-style log trace and metric envelopes are counted" {
 }
 
 test "stock .NET OTLP exporter fixtures decode" {
-    const fixtures = @import("otlp_dotnet_fixture");
+    const fixtures = @import("testdata/otlp_dotnet.zig");
     const log_stats = try decode(.logs, fixtures.logs, .{});
     try std.testing.expectEqual(@as(u64, 1), log_stats.log_records);
     const trace_stats = try decode(.traces, fixtures.traces, .{});
@@ -795,7 +795,7 @@ test "stock .NET OTLP exporter fixtures decode" {
 }
 
 test "item visitor emits stock exporter records and points" {
-    const fixtures = @import("otlp_dotnet_fixture");
+    const fixtures = @import("testdata/otlp_dotnet.zig");
     const Counter = struct {
         count: usize = 0,
         fn onItem(self: *@This(), _: Item) !void {
@@ -815,7 +815,7 @@ test "item visitor emits stock exporter records and points" {
 
 test "stock exporter metric points enter deduplicated metric storage" {
     const metric_storage = @import("../metrics.zig");
-    const fixtures = @import("otlp_dotnet_fixture");
+    const fixtures = @import("testdata/otlp_dotnet.zig");
     var metadata: [64 * 1024]u8 = undefined;
     var metric_store = try metric_storage.Store.init(&metadata, std.heap.pageSize());
     defer metric_store.deinit();
@@ -854,7 +854,7 @@ test "stock exporter spans enter normalized trace storage" {
     const trace_ingestion = @import("trace_ingestion.zig");
     const resource_storage = @import("../resources.zig");
     const scope_storage = @import("../scopes.zig");
-    const fixtures = @import("otlp_dotnet_fixture");
+    const fixtures = @import("testdata/otlp_dotnet.zig");
     var metadata: [64 * 1024]u8 = undefined;
     var trace_store = try trace_storage.Store.init(&metadata, std.heap.pageSize());
     defer trace_store.deinit();
@@ -901,7 +901,7 @@ test "stock exporter logs use global resource and scope registries" {
     const log_ingestion = @import("log_ingestion.zig");
     const resource_storage = @import("../resources.zig");
     const scope_storage = @import("../scopes.zig");
-    const fixtures = @import("otlp_dotnet_fixture");
+    const fixtures = @import("testdata/otlp_dotnet.zig");
     var metadata: [64 * 1024]u8 = undefined;
     var log_store = try log_storage.Store.init(&metadata, std.heap.pageSize());
     defer log_store.deinit();

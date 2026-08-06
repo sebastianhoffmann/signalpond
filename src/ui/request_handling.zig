@@ -1,5 +1,4 @@
 const std = @import("std");
-const build_options = @import("build_options");
 const http1 = @import("../http1.zig");
 const server_mod = @import("../server.zig");
 const storage_types = @import("../storage_types.zig");
@@ -12,7 +11,7 @@ const status_rendering = @import("status_rendering.zig");
 const templates = @import("templates.zig");
 const trace_rendering = @import("trace_rendering.zig");
 
-const index_html = build_options.index_html;
+const index_html = @embedFile("web/index.html");
 
 pub fn handleHead(self: *server_mod.Server, index: usize, head: http1.Head, head_len: usize) void {
     if (head.has_transfer_encoding or (head.content_length orelse 0) != 0) {

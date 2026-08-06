@@ -1,5 +1,4 @@
 const std = @import("std");
-const build_options = @import("build_options");
 const templates = @import("templates.zig");
 
 const State = struct {
@@ -50,21 +49,21 @@ var state: State = undefined;
 pub fn init(allocator: std.mem.Allocator, _: std.Io) !void {
     var initialized: State = .{ .allocator = allocator };
     errdefer initialized.deinit();
-    initialized.layout = try templates.parseLayout(allocator, build_options.layout_html);
-    initialized.traces_page = try templates.parseTraces(allocator, build_options.traces_html);
-    initialized.trace_list_item = try templates.parseTraceItem(allocator, build_options.trace_list_item_html);
-    initialized.trace_detail = try templates.parseTraceDetail(allocator, build_options.trace_detail_html);
-    initialized.trace_detail_span = try templates.parseTraceItem(allocator, build_options.trace_detail_span_html);
-    initialized.resource_detail = try templates.parseResourceDetail(allocator, build_options.resource_detail_html);
-    initialized.scope_detail = try templates.parseScopeDetail(allocator, build_options.scope_detail_html);
-    initialized.logs_page = try templates.parseLogs(allocator, build_options.logs_html);
-    initialized.log_list_item = try templates.parseLogItem(allocator, build_options.log_list_item_html);
-    initialized.log_detail = try templates.parseLogItem(allocator, build_options.log_detail_html);
-    initialized.metrics_page = try templates.parseMetrics(allocator, build_options.metrics_html);
-    initialized.metric_list_item = try templates.parseMetricItem(allocator, build_options.metric_list_item_html);
-    initialized.metric_detail = try templates.parseMetricDetail(allocator, build_options.metric_detail_html);
-    initialized.metric_detail_point = try templates.parseMetricDetailPoint(allocator, build_options.metric_detail_point_html);
-    initialized.status = try templates.parseStatus(allocator, build_options.status_html);
+    initialized.layout = try templates.parseLayout(allocator, @embedFile("web/layout.html"));
+    initialized.traces_page = try templates.parseTraces(allocator, @embedFile("web/traces.html"));
+    initialized.trace_list_item = try templates.parseTraceItem(allocator, @embedFile("web/trace_list_item.html"));
+    initialized.trace_detail = try templates.parseTraceDetail(allocator, @embedFile("web/trace_detail.html"));
+    initialized.trace_detail_span = try templates.parseTraceItem(allocator, @embedFile("web/trace_detail_span.html"));
+    initialized.resource_detail = try templates.parseResourceDetail(allocator, @embedFile("web/resource_detail.html"));
+    initialized.scope_detail = try templates.parseScopeDetail(allocator, @embedFile("web/scope_detail.html"));
+    initialized.logs_page = try templates.parseLogs(allocator, @embedFile("web/logs.html"));
+    initialized.log_list_item = try templates.parseLogItem(allocator, @embedFile("web/log_list_item.html"));
+    initialized.log_detail = try templates.parseLogItem(allocator, @embedFile("web/log_detail.html"));
+    initialized.metrics_page = try templates.parseMetrics(allocator, @embedFile("web/metrics.html"));
+    initialized.metric_list_item = try templates.parseMetricItem(allocator, @embedFile("web/metric_list_item.html"));
+    initialized.metric_detail = try templates.parseMetricDetail(allocator, @embedFile("web/metric_detail.html"));
+    initialized.metric_detail_point = try templates.parseMetricDetailPoint(allocator, @embedFile("web/metric_detail_point.html"));
+    initialized.status = try templates.parseStatus(allocator, @embedFile("web/status.html"));
     state = initialized;
 }
 
@@ -133,11 +132,11 @@ pub fn getStatus() ![]const templates.StatusPart {
 }
 
 pub fn getCss() ![]const u8 {
-    return build_options.app_css;
+    return @embedFile("web/app.css");
 }
 
 pub fn getJs() ![]const u8 {
-    return build_options.app_js;
+    return @embedFile("web/app.js");
 }
 
 pub fn watcherFd() std.posix.fd_t {
