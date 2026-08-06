@@ -1,4 +1,5 @@
 const std = @import("std");
+const config_mod = @import("../config.zig");
 const http1 = @import("../http1.zig");
 const server_mod = @import("../server.zig");
 const protobuf = @import("protobuf.zig");
@@ -103,6 +104,11 @@ pub fn handleHead(self: *server_mod.Server, index: usize, head: http1.Head, head
         self.prepareProtocolError(index, "404 Not Found", "unknown OTLP endpoint", head.keep_alive, if (head.keep_alive) .keep_alive else .close);
         return;
     };
+    if (!validAuthorization(self.config.otlp_auth, self.config.otlp_auth_token, head.authorization)) {
+        self.discardInput(index, head_len, 0);
+        prepareUnauthorized(self, index);
+        return;
+    }
     if (head.method != .POST) {
         self.discardInput(index, head_len, 0);
         self.prepareProtocolError(index, "405 Method Not Allowed", "OTLP endpoints require POST", false, .close);
@@ -158,6 +164,34 @@ pub fn handleHead(self: *server_mod.Server, index: usize, head: http1.Head, head
     } else {
         conn.state = .reading_body;
     }
+}
+
+fn validAuthorization(mode: config_mod.OtlpAuth, expected_token: ?[]const u8, authorization: ?[]const u8) bool {
+    if (mode == .none) return true;
+    const expected = expected_token orelse return false;
+    if (expected.len == 0) return false;
+    const value = authorization orelse return false;
+    if (value.len != "Bearer ".len + expected.len) return false;
+    if (!std.ascii.eqlIgnoreCase(value[0.."Bearer".len], "Bearer") or value["Bearer".len] != ' ') return false;
+    const supplied = value["Bearer ".len..];
+    var difference: u8 = 0;
+    for (supplied, expected) |actual, wanted| difference |= actual ^ wanted;
+    return difference == 0;
+}
+
+fn prepareUnauthorized(self: *server_mod.Server, index: usize) void {
+    const response = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n";
+    self.prepareRaw(index, response, &.{}, .close);
+}
+
+test "OTLP bearer authentication requires the configured token" {
+    try std.testing.expect(validAuthorization(.none, null, null));
+    try std.testing.expect(validAuthorization(.bearer, "secret-token", "Bearer secret-token"));
+    try std.testing.expect(validAuthorization(.bearer, "secret-token", "bearer secret-token"));
+    try std.testing.expect(!validAuthorization(.bearer, "secret-token", null));
+    try std.testing.expect(!validAuthorization(.bearer, "secret-token", "Basic secret-token"));
+    try std.testing.expect(!validAuthorization(.bearer, "secret-token", "Bearer wrong-token"));
+    try std.testing.expect(!validAuthorization(.bearer, "secret-token", "Bearer  secret-token"));
 }
 
 pub fn process(self: *server_mod.Server, index: usize) void {

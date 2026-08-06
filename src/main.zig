@@ -68,9 +68,11 @@ fn printUsage(io: std.Io) void {
             "  --max-request SIZE    maximum OTLP request body (default 4MiB)\n" ++
             "  --max-clients N       bounded connection slots (default 64)\n" ++
             "  --max-header SIZE     bytes per HTTP header buffer (default 16KiB)\n" ++
+            "  --otlp-auth bearer    require an OTLP bearer token\n" ++
             "  --ui-auth MODE        UI authentication: none or oidc (default none)\n" ++
             "  -h, --help            show this help\n\n" ++
-            "OIDC environment:\n" ++
+            "Authentication environment:\n" ++
+            "  SIGNALPOND_OTLP_AUTH_TOKEN    OTLP bearer token\n" ++
             "  SIGNALPOND_PUBLIC_URL         external UI URL\n" ++
             "  SIGNALPOND_OIDC_AUTHORITY      OIDC issuer URL used for discovery\n" ++
             "  SIGNALPOND_OIDC_CLIENT_ID      OIDC client identifier\n" ++

@@ -10,6 +10,11 @@ pub const UiAuth = enum {
     oidc,
 };
 
+pub const OtlpAuth = enum {
+    none,
+    bearer,
+};
+
 pub const Listener = struct {
     host: [4]u8,
     port: u16,
@@ -40,6 +45,8 @@ pub const Config = struct {
     max_request_bytes: usize = 4 * 1024 * 1024,
     max_clients: usize = 64,
     max_header_bytes: usize = 16 * 1024,
+    otlp_auth: OtlpAuth = .none,
+    otlp_auth_token: ?[]const u8 = null,
     ui_auth: UiAuth = .none,
     public_url: ?[]const u8 = null,
     oidc_authority: ?[]const u8 = null,
@@ -79,6 +86,9 @@ pub const Config = struct {
                 result.max_clients = std.fmt.parseInt(usize, value, 10) catch return error.InvalidValue;
             } else if (std.mem.eql(u8, arg, "--max-header")) {
                 result.max_header_bytes = try parseByteSize(value);
+            } else if (std.mem.eql(u8, arg, "--otlp-auth")) {
+                if (!std.mem.eql(u8, value, "bearer")) return error.InvalidOtlpAuth;
+                result.otlp_auth = .bearer;
             } else if (std.mem.eql(u8, arg, "--ui-auth")) {
                 result.ui_auth = std.meta.stringToEnum(UiAuth, value) orelse return error.InvalidUiAuth;
             } else return error.UnknownOption;
@@ -109,15 +119,20 @@ pub const Config = struct {
     }
 
     pub fn loadEnvironment(self: *Config, environ: *const std.process.Environ.Map) !void {
-        if (self.ui_auth != .oidc) return;
-        self.public_url = environ.get("SIGNALPOND_PUBLIC_URL") orelse return error.MissingPublicUrl;
-        self.oidc_authority = environ.get("SIGNALPOND_OIDC_AUTHORITY") orelse return error.MissingOidcAuthority;
-        self.oidc_client_id = environ.get("SIGNALPOND_OIDC_CLIENT_ID") orelse return error.MissingOidcClientId;
-        if (self.public_url.?.len == 0) return error.MissingPublicUrl;
-        if (self.oidc_authority.?.len == 0) return error.MissingOidcAuthority;
-        if (self.oidc_client_id.?.len == 0) return error.MissingOidcClientId;
-        const secret = environ.get("SIGNALPOND_OIDC_CLIENT_SECRET");
-        self.oidc_client_secret = if (secret != null and secret.?.len != 0) secret else null;
+        if (self.otlp_auth == .bearer) {
+            self.otlp_auth_token = environ.get("SIGNALPOND_OTLP_AUTH_TOKEN") orelse return error.MissingOtlpAuthToken;
+            if (self.otlp_auth_token.?.len == 0) return error.MissingOtlpAuthToken;
+        }
+        if (self.ui_auth == .oidc) {
+            self.public_url = environ.get("SIGNALPOND_PUBLIC_URL") orelse return error.MissingPublicUrl;
+            self.oidc_authority = environ.get("SIGNALPOND_OIDC_AUTHORITY") orelse return error.MissingOidcAuthority;
+            self.oidc_client_id = environ.get("SIGNALPOND_OIDC_CLIENT_ID") orelse return error.MissingOidcClientId;
+            if (self.public_url.?.len == 0) return error.MissingPublicUrl;
+            if (self.oidc_authority.?.len == 0) return error.MissingOidcAuthority;
+            if (self.oidc_client_id.?.len == 0) return error.MissingOidcClientId;
+            const secret = environ.get("SIGNALPOND_OIDC_CLIENT_SECRET");
+            self.oidc_client_secret = if (secret != null and secret.?.len != 0) secret else null;
+        }
     }
 
     pub fn storageBudget(self: Config) memory.StorageBudget {
@@ -248,4 +263,23 @@ test "OIDC requires its startup configuration" {
     try config.loadEnvironment(&environ);
     try std.testing.expectEqual(UiAuth.oidc, config.ui_auth);
     try std.testing.expectEqualStrings("secret", config.oidc_client_secret.?);
+}
+
+test "OTLP bearer authentication requires its startup token" {
+    const args = [_][]const u8{ "signalpond", "--otlp-auth", "bearer" };
+    var config = try Config.parse(&args);
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+    try std.testing.expectError(error.MissingOtlpAuthToken, config.loadEnvironment(&environ));
+    try environ.put("SIGNALPOND_OTLP_AUTH_TOKEN", "");
+    try std.testing.expectError(error.MissingOtlpAuthToken, config.loadEnvironment(&environ));
+    try environ.put("SIGNALPOND_OTLP_AUTH_TOKEN", "secret-token");
+    try config.loadEnvironment(&environ);
+    try std.testing.expectEqual(OtlpAuth.bearer, config.otlp_auth);
+    try std.testing.expectEqualStrings("secret-token", config.otlp_auth_token.?);
+}
+
+test "OTLP authentication does not need an explicit none mode" {
+    const args = [_][]const u8{ "signalpond", "--otlp-auth", "none" };
+    try std.testing.expectError(error.InvalidOtlpAuth, Config.parse(&args));
 }

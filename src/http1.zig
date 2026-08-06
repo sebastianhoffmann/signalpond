@@ -10,6 +10,7 @@ pub const Head = struct {
     content_type_protobuf: bool,
     content_encoding: ContentEncoding,
     has_transfer_encoding: bool,
+    authorization: ?[]const u8,
     cookie: ?[]const u8,
 };
 
@@ -25,12 +26,16 @@ pub fn parseHead(input: []const u8) !Head {
     var host_count: usize = 0;
     var connection_close = false;
     var connection_keep_alive = false;
+    var authorization: ?[]const u8 = null;
     var cookie: ?[]const u8 = null;
     var iterator = std.http.HeaderIterator.init(input);
     while (iterator.next()) |header| {
         if (!validHeaderName(header.name)) return error.InvalidHeaderName;
         if (!validHeaderValue(header.value)) return error.InvalidHeaderValue;
         if (std.ascii.eqlIgnoreCase(header.name, "host")) host_count += 1;
+        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) {
+            authorization = if (authorization == null) header.value else "";
+        }
         if (std.ascii.eqlIgnoreCase(header.name, "cookie")) {
             if (cookie != null) return error.MultipleCookieHeaders;
             cookie = header.value;
@@ -72,6 +77,7 @@ pub fn parseHead(input: []const u8) !Head {
             else => .unsupported,
         },
         .has_transfer_encoding = parsed.transfer_encoding != .none,
+        .authorization = authorization,
         .cookie = cookie,
     };
 }
@@ -117,6 +123,7 @@ test "parses the bounded OTLP header subset" {
     const head = try parseHead(
         "POST /v1/logs HTTP/1.1\r\n" ++
             "Host: localhost:4318\r\n" ++
+            "Authorization: Bearer token\r\n" ++
             "Content-Type: application/x-protobuf\r\n" ++
             "Content-Length: 8\r\n\r\n",
     );
@@ -124,6 +131,7 @@ test "parses the bounded OTLP header subset" {
     try std.testing.expectEqual(@as(?usize, 8), head.content_length);
     try std.testing.expect(head.keep_alive);
     try std.testing.expect(head.content_type_protobuf);
+    try std.testing.expectEqualStrings("Bearer token", head.authorization.?);
     try std.testing.expectEqual(ContentEncoding.identity, head.content_encoding);
 }
 
@@ -157,4 +165,15 @@ test "rejects framing ambiguity and malformed names" {
         "GET / HTTP/1.1\r\nHost: x\r\nBad Name: x\r\n\r\n",
     ));
     try std.testing.expectError(error.InvalidHost, parseHead("GET / HTTP/1.1\r\n\r\n"));
+}
+
+test "multiple authorization headers are unusable" {
+    const head = try parseHead(
+        "POST /v1/logs HTTP/1.1\r\n" ++
+            "Host: localhost:4318\r\n" ++
+            "Authorization: Bearer one\r\n" ++
+            "Authorization: Bearer two\r\n" ++
+            "Content-Length: 0\r\n\r\n",
+    );
+    try std.testing.expectEqualStrings("", head.authorization.?);
 }
