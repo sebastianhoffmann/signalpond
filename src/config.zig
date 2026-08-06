@@ -40,7 +40,7 @@ pub const Config = struct {
     logs_memory_bytes: usize = 96 * 1024 * 1024,
     traces_memory_bytes: usize = 128 * 1024 * 1024,
     metrics_memory_bytes: usize = 32 * 1024 * 1024,
-    otlp_http: Listener = .{ .host = .{ 0, 0, 0, 0 }, .port = 4318 },
+    otlp_http: Listener = .{ .host = .{ 127, 0, 0, 1 }, .port = 4318 },
     http: Listener = .{ .host = .{ 127, 0, 0, 1 }, .port = 18888 },
     max_request_bytes: usize = 4 * 1024 * 1024,
     max_clients: usize = 64,
@@ -119,12 +119,13 @@ pub const Config = struct {
     }
 
     pub fn loadEnvironment(self: *Config, environ: *const std.process.Environ.Map) !void {
+        self.public_url = environ.get("SIGNALPOND_PUBLIC_URL");
         if (self.otlp_auth == .bearer) {
             self.otlp_auth_token = environ.get("SIGNALPOND_OTLP_AUTH_TOKEN") orelse return error.MissingOtlpAuthToken;
             if (self.otlp_auth_token.?.len == 0) return error.MissingOtlpAuthToken;
         }
         if (self.ui_auth == .oidc) {
-            self.public_url = environ.get("SIGNALPOND_PUBLIC_URL") orelse return error.MissingPublicUrl;
+            if (self.public_url == null) return error.MissingPublicUrl;
             self.oidc_authority = environ.get("SIGNALPOND_OIDC_AUTHORITY") orelse return error.MissingOidcAuthority;
             self.oidc_client_id = environ.get("SIGNALPOND_OIDC_CLIENT_ID") orelse return error.MissingOidcClientId;
             if (self.public_url.?.len == 0) return error.MissingPublicUrl;
@@ -184,6 +185,23 @@ test "byte sizes and listeners" {
     try std.testing.expectEqual(@as(usize, 256 * 1024 * 1024), try parseByteSize("256MiB"));
     try std.testing.expectEqual(@as(u16, 4318), (try Listener.parse("0.0.0.0:4318")).port);
     try std.testing.expectError(error.InvalidListener, Listener.parse("localhost:80"));
+}
+
+test "listeners default to localhost" {
+    const config: Config = .{};
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, config.http.host);
+    try std.testing.expectEqual(@as(u16, 18888), config.http.port);
+    try std.testing.expectEqual([4]u8{ 127, 0, 0, 1 }, config.otlp_http.host);
+    try std.testing.expectEqual(@as(u16, 4318), config.otlp_http.port);
+}
+
+test "public URL is loaded independently of UI authentication" {
+    var config: Config = .{};
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+    try environ.put("SIGNALPOND_PUBLIC_URL", "http://localhost:18888");
+    try config.loadEnvironment(&environ);
+    try std.testing.expectEqualStrings("http://localhost:18888", config.public_url.?);
 }
 
 test "storage memory is split while operational memory is added" {

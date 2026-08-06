@@ -35,7 +35,7 @@ zig build test
 Start Signalpond:
 
 ```sh
-zig build run -- --storage-memory 256MiB --otlp-http 0.0.0.0:4318 --http 127.0.0.1:18888
+zig build run -- --storage-memory 256MiB --otlp-http 127.0.0.1:4318 --http 127.0.0.1:18888
 ```
 
 Open `http://127.0.0.1:18888/` in a browser. The root page redirects to the

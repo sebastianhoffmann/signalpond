@@ -47,6 +47,7 @@ pub fn main(init: std.process.Init) !void {
         "Signalpond 0.1.0-dev\nfixed heap: {d} bytes at 0x{x}\nstorage:    {d} bytes (logs {d}, traces {d}, metrics {d})\nresources:  {d} bytes (2 MiB attributes)\nscopes:     {d} bytes (1 MiB data)\noperational:{d} bytes\notlp/http: {d}.{d}.{d}.{d}:{d}\nui/http:   {d}.{d}.{d}.{d}:{d}\nconnection slots: {d}; ingestion slots: {d}\n",
         .{ heap.len, @intFromPtr(heap.ptr), layout.storage.capacity, config.logs_memory_bytes, config.traces_memory_bytes, config.metrics_memory_bytes, layout.resources.capacity, layout.scopes.capacity, layout.operationalCapacity(), config.otlp_http.host[0], config.otlp_http.host[1], config.otlp_http.host[2], config.otlp_http.host[3], config.otlp_http.port, config.http.host[0], config.http.host[1], config.http.host[2], config.http.host[3], config.http.port, config.max_clients, layout.ingestion_slots },
     );
+    if (config.public_url) |public_url| try stderr.print("ui/public: {s}\n", .{public_url});
     try stderr.flush();
 
     try server.run();
@@ -63,7 +64,7 @@ fn printUsage(io: std.Io) void {
             "  --traces-memory SIZE  explicit trace storage; minimum 64KiB; requires all signal sizes\n" ++
             "  --metrics-memory SIZE explicit metric storage; minimum 64KiB; requires all signal sizes\n" ++
             "  --memory SIZE         compatibility alias for --storage-memory\n" ++
-            "  --otlp-http IP:PORT   OTLP listener (default 0.0.0.0:4318)\n" ++
+            "  --otlp-http IP:PORT   OTLP listener (default 127.0.0.1:4318)\n" ++
             "  --http IP:PORT        UI/API listener (default 127.0.0.1:18888)\n" ++
             "  --max-request SIZE    maximum OTLP request body (default 4MiB)\n" ++
             "  --max-clients N       bounded connection slots (default 64)\n" ++
